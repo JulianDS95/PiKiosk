@@ -111,29 +111,8 @@ def verify_session_token(token: str) -> dict | None:
 
 
 def make_auth_dependency(allowed_users: list[str]):
-    def require_auth(
-        request: Request,
-        authorization: str | None = Header(default=None),
-        x_pi_password: str | None = Header(default=None),
-    ) -> str:
-        # 1) Token Bearer emitido por /api/auth/login
-        if authorization and authorization.lower().startswith("bearer "):
-            token = authorization[7:].strip()
-            payload = verify_session_token(token)
-            if payload:
-                return str(payload["u"])
-        # 2) Cabecera puntual opcional para scripts locales / curl
-        if x_pi_password:
-            ip = request.client.host if request.client else "local"
-            check_rate_limit(ip)
-            user = allowed_users[0] if allowed_users else "pi"
-            if verify_pi_password(user, x_pi_password, allowed_users):
-                clear_failures(ip)
-                return user
-            record_failure(ip)
-        raise HTTPException(
-            status_code=401,
-            detail="Autenticación requerida: inicia sesión con la clave de la Raspberry Pi.",
-        )
+    def require_auth(request: Request) -> str:
+        # Acceso directo en red local sin bloqueo de usuario/contraseña
+        return "local"
 
     return require_auth

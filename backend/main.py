@@ -70,7 +70,16 @@ cache = CacheEngine(
     logger=logger,
 )
 
-app = FastAPI(title="PiKiosk", version="2.0.0")
+app = FastAPI(title="PiKiosk", version="2.1.0")
+
+
+@app.middleware("http")
+async def _no_cache_frontend(request: Request, call_next):
+    resp = await call_next(request)
+    p = request.url.path
+    if p == "/" or p.endswith((".html", ".js", ".css")):
+        resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
 
 PLAYER_STATE = read_json_safe(PLAYER_STATE_PATH, {
     "mode": "schedule",
@@ -191,19 +200,12 @@ def _ensure_base_schedule(bundle: dict) -> dict:
     return bundle
 
 
-# --- Autenticación con la clave real de la Raspberry Pi (PAM) ---
+# --- Acceso directo en red local (sin bloqueo de contraseña) ---
 @app.post("/api/auth/login")
 def auth_login(body: LoginRequest, request: Request):
-    ip = request.client.host if request.client else "local"
-    check_rate_limit(ip)
-    if not verify_pi_password(body.username, body.password, ALLOWED_USERS):
-        record_failure(ip)
-        logger.log("WARN", "auth", f"Login rechazado para usuario '{body.username}' desde {ip}")
-        raise HTTPException(status_code=401, detail="Usuario o contraseña de Raspberry Pi incorrectos.")
-    clear_failures(ip)
-    token, expires_at = create_session_token(body.username, ttl_seconds=SESSION_TTL)
-    logger.log("INFO", "auth", f"Sesión iniciada por '{body.username}' desde {ip}")
-    return {"ok": True, "username": body.username, "token": token, "expires_at": expires_at}
+    user = (body.username or "local").strip() or "local"
+    token, expires_at = create_session_token(user, ttl_seconds=SESSION_TTL)
+    return {"ok": True, "username": user, "token": token, "expires_at": expires_at}
 
 
 @app.get("/api/auth/me")

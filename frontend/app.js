@@ -6,18 +6,8 @@ let selectedSsid = '';
 let showInlinePass = false;
 let probedEmbedMode = 'iframe';
 
-function authHeaders(extra = {}) {
-  return authToken ? { ...extra, Authorization: 'Bearer ' + authToken } : extra;
-}
-
 async function apiFetch(url, opts = {}) {
-  const res = await fetch(url, { ...opts, headers: authHeaders(opts.headers || {}) });
-  if (res.status === 401) {
-    $('#authBar').style.display = 'block';
-    $('#btnLogout').style.display = 'none';
-    $('#authMsg').textContent = 'Inicia sesión con la contraseña de tu Raspberry Pi para aplicar cambios.';
-  }
-  return res;
+  return fetch(url, opts);
 }
 
 document.querySelectorAll('.tabs button').forEach((btn) => {
@@ -38,32 +28,6 @@ document.addEventListener('click', (e) => {
   t.textContent = inp.type === 'password' ? 'Ver' : 'Ocultar';
 });
 
-$('#loginForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: $('#loginUser').value.trim(), password: $('#loginPass').value }),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    $('#authMsg').textContent = data.detail || 'Contraseña incorrecta.';
-    return;
-  }
-  authToken = data.token;
-  sessionStorage.setItem('pikiosk_token', authToken);
-  $('#loginPass').value = '';
-  $('#authBar').style.display = 'none';
-  $('#btnLogout').style.display = 'inline-block';
-});
-
-$('#btnLogout').addEventListener('click', () => {
-  authToken = '';
-  sessionStorage.removeItem('pikiosk_token');
-  $('#authBar').style.display = 'block';
-  $('#btnLogout').style.display = 'none';
-});
-
 async function refreshAll() {
   try {
     const [stRes, hRes] = await Promise.all([fetch('/api/status'), fetch('/api/system/health')]);
@@ -73,10 +37,6 @@ async function refreshAll() {
     $('#healthBox').textContent =
       'CPU: ' + (h.cpu_temp_c ?? '—') + ' °C · RAM libre: ' + h.ram_available_mb + '/' + h.ram_total_mb +
       ' MB · SD libre: ' + h.disk_free_mb + ' MB · Throttle: ' + h.throttled;
-    if (authToken) {
-      $('#authBar').style.display = 'none';
-      $('#btnLogout').style.display = 'inline-block';
-    }
   } catch {
     $('#connLabel').textContent = 'Sin API';
   }

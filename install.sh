@@ -144,7 +144,64 @@ ExecStart=-/sbin/agetty --autologin ${RUN_USER} --noclear %I \$TERM
 EOF
 fi
 
-# Entradas de autoarranque de escritorio (X11/LXDE y Wayland/labwc) protegidas con flock
+# Crear tema de cursor 100% transparente (oculta el mouse en Wayland/labwc, X11, GTK y Chromium)
+mkdir -p /usr/share/icons/pikiosk-hidden/cursors
+cat >/usr/share/icons/pikiosk-hidden/index.theme <<'EOF'
+[Icon Theme]
+Name=pikiosk-hidden
+Comment=Transparent cursor for kiosk mode
+EOF
+python3 - <<'PYEOF'
+import os, struct, pathlib
+base = pathlib.Path("/usr/share/icons/pikiosk-hidden/cursors")
+base.mkdir(parents=True, exist_ok=True)
+# Archivo Xcursor válido 1x1 completamente transparente (ARGB=0x00000000)
+img_header = struct.pack("<IIIIIIIII", 36, 0xfffd0002, 16, 1, 1, 1, 0, 0, 0)
+pixel = struct.pack("<I", 0)
+toc_offset = 16 + 12
+file_header = struct.pack("<4sIII", b"Xcur", 16, 0x10000, 1)
+toc_entry = struct.pack("<III", 0xfffd0002, 16, toc_offset)
+empty = base / "left_ptr"
+empty.write_bytes(file_header + toc_entry + img_header + pixel)
+for name in [
+    "default", "arrow", "pointer", "hand", "hand1", "hand2", "text", "xterm",
+    "wait", "watch", "progress", "crosshair", "move", "grab", "grabbing",
+    "not-allowed", "no-drop", "help", "context-menu", "all-scroll",
+    "ns-resize", "ew-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize",
+    "08e8e1c95fe2fc01f976f1e063a24ccd", "3ecb610c1bf2410f44200f48c40d3599",
+    "9d800788f1b08800ae810202386a0822", "e29285e634086352946a0e7090d73106",
+]:
+    link = base / name
+    if not link.exists():
+        os.symlink("left_ptr", link)
+PYEOF
+
+# Políticas gestionadas de Chromium: desactivan traducción/idioma, notificaciones, contraseñas y pop-ups
+mkdir -p /etc/chromium/policies/managed /etc/chromium-browser/policies/managed
+cat >/etc/chromium/policies/managed/pikiosk.json <<'EOF'
+{
+  "TranslateEnabled": false,
+  "DefaultNotificationsSetting": 2,
+  "DefaultGeolocationSetting": 2,
+  "DefaultPopupsSetting": 2,
+  "PasswordManagerEnabled": false,
+  "AutofillAddressEnabled": false,
+  "AutofillCreditCardEnabled": false,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "PromotionsEnabled": false,
+  "MetricsReportingEnabled": false,
+  "WelcomePageOnOSUpgradeEnabled": false,
+  "ComponentUpdatesEnabled": false,
+  "RestoreOnStartup": 0,
+  "CommandLineFlagSecurityWarningsEnabled": false,
+  "SpellcheckEnabled": false,
+  "SuppressUnsupportedOSWarning": true
+}
+EOF
+cp /etc/chromium/policies/managed/pikiosk.json /etc/chromium-browser/policies/managed/pikiosk.json
+
+# Configurar Wayland/labwc para ocultar cursor y evitar pop-ups de notificación desde el arranque
 mkdir -p "${RUN_HOME}/.config/autostart" "${RUN_HOME}/.config/labwc"
 cat >"${RUN_HOME}/.config/autostart/rpi-kiosk.desktop" <<'EOF'
 [Desktop Entry]
@@ -156,6 +213,11 @@ X-GNOME-Autostart-enabled=true
 Terminal=false
 EOF
 
+LABWC_ENV="${RUN_HOME}/.config/labwc/environment"
+touch "${LABWC_ENV}"
+grep -q '^XCURSOR_THEME=' "${LABWC_ENV}" && sed -i 's/^XCURSOR_THEME=.*/XCURSOR_THEME=pikiosk-hidden/' "${LABWC_ENV}" || echo 'XCURSOR_THEME=pikiosk-hidden' >> "${LABWC_ENV}"
+grep -q '^XCURSOR_SIZE=' "${LABWC_ENV}" && sed -i 's/^XCURSOR_SIZE=.*/XCURSOR_SIZE=1/' "${LABWC_ENV}" || echo 'XCURSOR_SIZE=1' >> "${LABWC_ENV}"
+
 LABWC_AUTO="${RUN_HOME}/.config/labwc/autostart"
 touch "${LABWC_AUTO}"
 if ! grep -q '/opt/rpi-kiosk/scripts/kiosk-launcher.sh' "${LABWC_AUTO}"; then
@@ -166,6 +228,7 @@ chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.config/autostart" "${RUN_HOME}/
 chown -R "${KIOSK_USER}:${KIOSK_USER}" "${APP_DIR}" "${DATA_DIR}"
 chmod 640 "${ETC_DIR}/kiosk.json"
 chown root:"${KIOSK_USER}" "${ETC_DIR}/kiosk.json"
+[[ -d "${SRC_DIR}/.git" ]] && echo "${SRC_DIR}" > "${ETC_DIR}/source-repo.txt"
 
 cp "${SRC_DIR}"/config/systemd/*.service "${SRC_DIR}"/config/systemd/*.timer /etc/systemd/system/
 # Ajustar rpi-kiosk-display.service al usuario real de la sesión gráfica
@@ -173,7 +236,9 @@ sed -i "s/^User=kiosk$/User=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.
 sed -i "s/^Group=kiosk$/Group=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.service
 sed -i "s|^Environment=XDG_RUNTIME_DIR=.*|Environment=XDG_RUNTIME_DIR=/run/user/${RUN_UID}|" /etc/systemd/system/rpi-kiosk-display.service
 
+rm -rf /dev/shm/rpi-kiosk-webcache* 2>/dev/null || true
 systemctl daemon-reload
-systemctl enable --now rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer
+systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer
+systemctl restart rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer
 
 echo "[OK] PiKiosk instalado (pantalla en usuario: ${RUN_USER}). Portal: http://${DESIRED_HOST}.local:8080 (Acceso con la clave de tu usuario Raspberry Pi OS)."

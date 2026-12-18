@@ -67,13 +67,22 @@ detect_and_wait_display() {
   return 1
 }
 
+export XCURSOR_THEME="pikiosk-hidden"
+export XCURSOR_PATH="/usr/share/icons:${USER_HOME}/.icons"
+export XCURSOR_SIZE=1
+
 disable_desktop_chrome() {
+  # Detener demonios de notificaciones de escritorio en X11 y Wayland
+  pkill -x dunst notify-osd mako swaync xfce4-notifyd lxqt-notificationd 2>/dev/null || true
   if [[ "${DISPLAY_SERVER}" == "x11" ]]; then
     xset s off -dpms s noblank 2>/dev/null || true
-    unclutter -idle 0.1 -root >/dev/null 2>&1 &
-    pkill -x dunst notify-osd 2>/dev/null || true
+    command -v xdotool >/dev/null 2>&1 && xdotool mousemove 9999 9999 2>/dev/null || true
+    if command -v unclutter >/dev/null 2>&1; then
+      pkill -x unclutter 2>/dev/null || true
+      unclutter -idle 0 -root >/dev/null 2>&1 &
+    fi
   elif [[ "${DISPLAY_SERVER}" == "wayland" ]]; then
-    pkill -x swayidle mako 2>/dev/null || true
+    pkill -x swayidle 2>/dev/null || true
     wlr-randr --output HDMI-A-1 --on 2>/dev/null || true
   fi
 }
@@ -100,6 +109,33 @@ stop_child() {
 }
 trap 'stop_child; exit 0' INT TERM EXIT
 
+write_clean_chromium_prefs() {
+  local prefs="$1"
+  mkdir -p "$(dirname "${prefs}")"
+  python3 - "${prefs}" <<'PYEOF'
+import json, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+try:
+    data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+except Exception:
+    data = {}
+data["credentials_enable_service"] = False
+data["translate"] = {"enabled": False}
+data["translate_blocked_languages"] = ["es", "en", "pt", "fr", "de", "it", "ca", "ja", "zh-CN", "ru"]
+data["intl"] = {"accept_languages": "es-AR,es,en"}
+data["distribution"] = {"suppress_first_run_bubble": True, "show_welcome_page": False, "skip_first_run_ui": True}
+data["session"] = {"restore_on_startup": 4}
+prof = data.setdefault("profile", {})
+prof["exit_type"] = "Normal"
+prof["exited_cleanly"] = True
+prof["password_manager_enabled"] = False
+dcs = prof.setdefault("default_content_setting_values", {})
+for k in ("notifications", "geolocation", "media_stream", "media_stream_mic", "media_stream_camera", "popups", "automatic_downloads", "clipboard", "sensors"):
+    dcs[k] = 2
+p.write_text(json.dumps(data), encoding="utf-8")
+PYEOF
+}
+
 start_chromium_bg() {
   local url="$1"
   local mute_flag="--mute-audio"
@@ -113,19 +149,23 @@ start_chromium_bg() {
   fi
 
   local prefs="${TMP_PROFILE}/Default/Preferences"
-  mkdir -p "$(dirname "${prefs}")"
-  [[ -f "${prefs}" ]] && sed -i 's/"exited_cleanly":false/"exited_cleanly":true/g; s/"exit_type":"Crashed"/"exit_type":"Normal"/g' "${prefs}" || true
+  write_clean_chromium_prefs "${prefs}"
   rm -f "${TMP_PROFILE}/SingletonLock" "${TMP_PROFILE}/SingletonSocket" "${TMP_PROFILE}/SingletonCookie" 2>/dev/null || true
 
   echo "[*] Abriendo en Chromium kiosco: ${url}"
   # shellcheck disable=SC2086
+  XCURSOR_THEME="pikiosk-hidden" XCURSOR_PATH="/usr/share/icons:${USER_HOME}/.icons" XCURSOR_SIZE=1 \
   "${CHROME_BIN}" --kiosk "${url}" \
     --user-data-dir="${TMP_PROFILE}" \
     --disk-cache-dir="/dev/shm/rpi-kiosk-webcache-${USER_UID}" \
     --disk-cache-size=67108864 \
-    --noerrdialogs --disable-infobars --disable-session-crashed-bubble \
-    --disable-features=TranslateUI,OptimizationHints,MediaRouter \
-    --disable-notifications --overscroll-history-navigation=0 --disable-pinch \
+    --lang=es --accept-lang=es-AR,es \
+    --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-restore-session-state \
+    --disable-features=Translate,TranslateUI,OptimizationHints,MediaRouter,InfiniteSessionRestore,AutofillServerCommunication,PrivacySandboxSettings4,PushMessaging \
+    --disable-translate --disable-notifications --deny-permission-prompts --disable-save-password-bubble \
+    --disable-popup-blocking --disable-sync --disable-default-apps --disable-component-update --disable-extensions \
+    --suppress-message-center-popups --simulate-outdated-no-au="Tue, 31 Dec 2099 23:59:59 GMT" \
+    --overscroll-history-navigation=0 --disable-pinch \
     --no-first-run --no-default-browser-check --check-for-update-interval=31536000 \
     --password-store=basic --autoplay-policy=no-user-gesture-required ${mute_flag} \
     ${wayland_flags} ${CHROMIUM_EXTRA} &

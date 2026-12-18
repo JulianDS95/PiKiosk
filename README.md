@@ -6,7 +6,8 @@ Solución completa, idempotente y lista para producción en **Raspberry Pi 2, 3 
 
 ## Características principales
 
-- **Autenticación con la contraseña real de la Raspberry Pi (PAM):** no existe PIN estático. Todos los endpoints de escritura (`POST`/`PUT`/`DELETE`), captura de pantalla y exportación requieren iniciar sesión con la clave del usuario del sistema (`pi` / `pi`), con *rate limiting* y token Bearer HMAC-SHA256.
+- **Acceso local directo:** abre `http://<ip>:8080` desde tu celular en la red local sin bloqueos de usuario/contraseña.
+- **Pantalla limpia sin cursor ni pop-ups:** tema de cursor transparente (X11 y Wayland/`labwc`), políticas gestionadas de Chromium que desactivan traducción/idioma, notificaciones, contraseñas y mensajes de restauración.
 - **QR híbrido accesible desde cualquier red:** túnel saliente cifrado (Cloudflare Quick/Named, Tailscale o relay WebSocket propio) sin abrir puertos entrantes + AP Wi-Fi temporal `RPi-Kiosk-Setup` si no hay Internet.
 - **Wi-Fi inline con ver/ocultar contraseña y rollback automático:** al tocar una red se despliega la contraseña en esa misma tarjeta con botón *Ver / Ocultar*.
 - **Control de reproducción y páginas web:** Anterior, Pausar/Reanudar, Siguiente, Audio/Silencio, Recargar, modo URL directa y **detección automática de `X-Frame-Options` / CSP** para abrir en Chromium nativo cuando el sitio bloquea `iframe`.

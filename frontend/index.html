@@ -11,25 +11,8 @@
     <h1>rpi-kiosk</h1>
     <div class="row-gap">
       <span id="connLabel" class="muted small">Cargando…</span>
-      <button id="btnLogout" class="btn-secondary small" style="display:none;">Salir</button>
     </div>
   </header>
-
-  <!-- Barra de autenticación con la contraseña real de la Raspberry Pi (PAM) -->
-  <div id="authBar" class="auth-banner">
-    <form id="loginForm" class="auth-form">
-      <strong class="small">Acceso con clave de la Raspberry Pi</strong>
-      <div class="row-2-auth">
-        <input id="loginUser" value="pi" placeholder="Usuario (ej. pi)" required />
-        <div class="pass-wrap">
-          <input id="loginPass" type="password" placeholder="Contraseña de la Pi" required />
-          <button type="button" class="btn-eye" data-toggle-pass="loginPass">Ver</button>
-        </div>
-      </div>
-      <button type="submit" class="btn-primary">Desbloquear cambios</button>
-      <p id="authMsg" class="muted small status-msg"></p>
-    </form>
-  </div>
 
   <nav class="tabs" role="tablist">
     <button data-tab="wifi" class="active">Wi-Fi</button>
