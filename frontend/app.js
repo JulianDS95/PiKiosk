@@ -1,5 +1,4 @@
 const $ = (s) => document.querySelector(s);
-let authToken = sessionStorage.getItem('pikiosk_token') || '';
 let currentBundle = { assets: [], schedules: [] };
 let wifiNets = [];
 let selectedSsid = '';
@@ -81,9 +80,16 @@ function renderWifi() {
 }
 
 async function scanWifi() {
-  const res = await fetch('/api/wifi/scan');
-  wifiNets = await res.json();
-  renderWifi();
+  try {
+    const res = await fetch('/api/wifi/scan');
+    if (!res.ok) throw new Error('scan_failed');
+    const data = await res.json();
+    wifiNets = Array.isArray(data) ? data : [];
+    renderWifi();
+  } catch {
+    wifiNets = [];
+    $('#wifiList').innerHTML = '<p class="muted small">No se pudieron escanear redes Wi-Fi en este momento.</p>';
+  }
 }
 
 $('#btnProbeUrl').addEventListener('click', async () => {
@@ -124,7 +130,10 @@ document.querySelectorAll('.btn-mode').forEach((b) => b.addEventListener('click'
 $('#urlForm').addEventListener('submit', (e) => {
   e.preventDefault();
   let url = $('#webUrlInput').value.trim();
-  if (url && !/^https?:///i.test(url) && !url.startsWith('/widgets/')) url = 'https://' + url;
+  const lower = url.toLowerCase();
+  if (url && !lower.startsWith('http://') && !lower.startsWith('https://') && !url.startsWith('/widgets/')) {
+    url = 'https://' + url;
+  }
   sendControl({ action: 'set_url', url, title: $('#webTitleInput').value.trim(), embed_mode: probedEmbedMode || 'auto', add_to_schedule: $('#webAddToSchedule').checked });
 });
 $('#btnResetQr').addEventListener('click', () => apiFetch('/api/pairing/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: 'web' }) }));
@@ -303,7 +312,7 @@ $('#btnSaveSchedule').addEventListener('click', async () => {
     method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(currentBundle),
   });
-  $('#schMsg').textContent = r.ok ? 'Orden y duraciones guardados.' : 'Inicia sesión para guardar.';
+  $('#schMsg').textContent = r.ok ? 'Orden y duraciones guardados.' : 'No se pudo guardar la agenda.';
   if (r.ok) loadNowPlaying();
 });
 
@@ -336,7 +345,7 @@ $('#displayForm').addEventListener('submit', async (e) => {
       weekly_reboot_day: Number($('#rebootDay').value), weekly_reboot_time: $('#rebootTime').value,
     }),
   });
-  $('#sysMsg').textContent = r.ok ? 'Ajustes de pantalla y reinicio guardados.' : 'Inicia sesión para guardar.';
+  $('#sysMsg').textContent = r.ok ? 'Ajustes de pantalla y reinicio guardados.' : 'No se pudieron guardar los ajustes.';
 });
 $('#btnCecOn').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'on' }) }));
 $('#btnCecOff').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'off' }) }));
@@ -366,12 +375,16 @@ $('#widgetForm').addEventListener('submit', async (e) => {
     method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ notice_title: $('#wNoticeTitle').value, notice_body: $('#wNoticeBody').value, notice_bg: $('#wNoticeBg').value, menu_title: 'Menú y tarifas', menu_items: [] }),
   });
-  $('#widgetMsg').textContent = r.ok ? 'Widgets actualizados.' : 'Requiere sesión.';
+  $('#widgetMsg').textContent = r.ok ? 'Widgets actualizados.' : 'No se pudieron guardar los widgets.';
 });
 
 async function loadLogs() {
-  const d = await (await fetch('/api/logs?limit=60')).json();
-  $('#logsBox').textContent = (d.entries || []).map((e) => e.timestamp + ' [' + e.level + '] ' + e.component + ': ' + e.message).join('\n');
+  try {
+    const d = await (await fetch('/api/logs?limit=60')).json();
+    $('#logsBox').textContent = (d.entries || []).map((e) => e.timestamp + ' [' + e.level + '] ' + e.component + ': ' + e.message).join('\n');
+  } catch {
+    $('#logsBox').textContent = 'Sin logs disponibles aún.';
+  }
 }
 
 $('#btnScan').addEventListener('click', scanWifi);
