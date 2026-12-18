@@ -1,0 +1,10 @@
+[Unit]
+Description=Run rpi-kiosk Wi-Fi/AP fallback watchdog every 30s
+
+[Timer]
+OnBootSec=35s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

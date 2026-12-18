@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>Configuración · rpi-kiosk</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>rpi-kiosk</h1>
+    <span id="connLabel" class="muted">Cargando estado…</span>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button data-tab="wifi" class="active">Wi-Fi</button>
+    <button data-tab="schedule">Agenda</button>
+    <button data-tab="cache">Caché</button>
+    <button data-tab="logs">Logs</button>
+  </nav>
+
+  <main>
+    <section id="tab-wifi" class="panel active">
+      <div class="row-between">
+        <h2>Redes cercanas</h2>
+        <button id="btnScan" class="btn-secondary">Escanear</button>
+      </div>
+      <div id="wifiList" class="list"></div>
+      <form id="wifiForm" class="card">
+        <label>SSID seleccionado
+          <input id="wifiSsid" required placeholder="Nombre de red" />
+        </label>
+        <label>Contraseña
+          <input id="wifiPass" type="password" placeholder="Dejar vacío si es abierta" />
+        </label>
+        <button type="submit" class="btn-primary">Probar y aplicar con rollback</button>
+        <p id="wifiMsg" class="muted small"></p>
+      </form>
+    </section>
+
+    <section id="tab-schedule" class="panel">
+      <h2>Agenda y contenidos</h2>
+      <p class="muted small">Se guarda de forma atómica (fsync + rename) y se mantiene offline.</p>
+      <div id="scheduleList" class="list"></div>
+      <button id="btnSaveSchedule" class="btn-primary">Guardar y sincronizar caché</button>
+      <p id="schMsg" class="muted small"></p>
+    </section>
+
+    <section id="tab-cache" class="panel">
+      <h2>Estado de caché local</h2>
+      <div id="cacheSummary" class="card muted"></div>
+      <div class="card">
+        <h3>Re-emparejamiento / Reset QR</h3>
+        <input id="resetPin" type="password" placeholder="PIN de seguridad" />
+        <button id="btnResetQr" class="btn-danger">Mostrar QR en pantalla</button>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="panel">
+      <div class="row-between">
+        <h2>Registros acotados</h2>
+        <button id="btnRefreshLogs" class="btn-secondary">Actualizar</button>
+      </div>
+      <pre id="logsBox" class="logs"></pre>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+[Unit]
+Description=rpi-kiosk API Backend, Cache Engine & Scheduler
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kiosk
+Group=kiosk
+WorkingDirectory=/opt/rpi-kiosk/backend
+Environment=KIOSK_CONFIG=/etc/rpi-kiosk/kiosk.json
+Environment=KIOSK_HW_PROFILE=/etc/rpi-kiosk/hw-profile.json
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/rpi-kiosk/venv/bin/uvicorn main:app --host 0.0.0.0 --port 8080 --workers 1 --log-level warning
+Restart=always
+RestartSec=3
+WatchdogSec=45
+OOMScoreAdjust=-200
+NoNewPrivileges=no
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

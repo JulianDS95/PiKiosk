@@ -1,0 +1,9 @@
+[Unit]
+Description=rpi-kiosk Connectivity & Temporary AP Fallback Watchdog
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/rpi-kiosk/scripts/wifi-manager.sh watchdog
+StandardOutput=journal
+StandardError=journal

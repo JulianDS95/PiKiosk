@@ -1,0 +1,18 @@
+[Unit]
+Description=rpi-kiosk Outbound Encrypted Tunnel Manager (Zero Inbound Ports)
+After=network-online.target rpi-kiosk-api.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kiosk
+Group=kiosk
+Environment=KIOSK_CONFIG=/etc/rpi-kiosk/kiosk.json
+ExecStart=/opt/rpi-kiosk/scripts/tunnel-manager.sh run
+Restart=always
+RestartSec=8
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
