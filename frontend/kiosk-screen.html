@@ -2,92 +2,47 @@
 <html lang="es">
 <head>
   <meta charset="utf-8" />
-  <title>Kiosk Display · rpi-kiosk</title>
+  <title>PiKiosk Display</title>
   <style>
-    html, body {
-      margin: 0; width: 100vw; height: 100vh; overflow: hidden;
-      background: #0f172a; color: #f8fafc; cursor: none;
-      font-family: system-ui, -apple-system, sans-serif;
-    }
-    .layer {
-      position: fixed; inset: 0; width: 100%; height: 100%;
-      opacity: 0; transition: opacity 0.45s ease; border: 0; object-fit: cover;
-    }
-    .layer.visible { opacity: 1; }
-    .center-card {
-      position: fixed; inset: 0; display: flex; flex-direction: column;
-      align-items: center; justify-content: center; gap: 16px; text-align: center;
-      padding: 40px;
-    }
-    .meta { color: #cbd5e1; font-size: 18px; max-width: 680px; }
-    .url { font-family: monospace; font-size: 15px; color: #5eead4; }
+    html,body{margin:0;width:100vw;height:100vh;overflow:hidden;background:#0f172a;color:#f8fafc;cursor:none;font-family:system-ui,sans-serif;}
+    .layer{position:fixed;inset:0;width:100%;height:100%;opacity:0;transition:opacity .45s ease;border:0;object-fit:cover;}
+    .layer.visible{opacity:1;}
+    .center{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center;padding:40px;}
   </style>
 </head>
 <body>
-  <!-- Doble buffer visual para transiciones sin parpadeo negro -->
   <div id="stage"></div>
-  <div id="overlay" class="center-card" style="display:none;"></div>
-
+  <div id="overlay" class="center" style="display:none;"></div>
   <script>
-    const stage = document.getElementById('stage');
-    const overlay = document.getElementById('overlay');
-
-    function showPairing(info) {
-      overlay.style.display = 'flex';
-      overlay.innerHTML =
-        '<h1 style="margin:0;font-size:36px;">Configuración inicial de pantalla</h1>' +
-        '<p class="meta">Escanea el código QR desde cualquier red para configurar Wi-Fi, contenidos y horarios.</p>' +
-        '<div class="url">' + (info.remote_url || info.local_url) + '</div>' +
-        '<p class="meta" style="font-size:15px;">Sin Internet: conéctate al Wi-Fi temporal <strong>' + info.ap_ssid + '</strong></p>';
-    }
-
-    function showFallback() {
-      overlay.style.display = 'flex';
-      overlay.innerHTML =
-        '<h1 style="margin:0;font-size:32px;">Escena de respaldo offline</h1>' +
-        '<p class="meta">Esperando reconexión o próxima franja programada en agenda local.</p>';
-    }
-
-    async function tick() {
-      try {
-        const res = await fetch('/api/player/current');
-        const data = await res.json();
-        if (data.pairing_required) {
-          const st = await (await fetch('/api/status')).json();
-          showPairing(st.pairing);
-          return setTimeout(tick, 5000);
+    const stage=document.getElementById('stage'),overlay=document.getElementById('overlay');
+    let lastUrl='',lastReload=-1;
+    async function tick(){
+      try{
+        const d=await (await fetch('/api/player/current')).json();
+        const c=d.control||{};
+        if(d.pairing_required){
+          const st=await (await fetch('/api/status')).json();
+          overlay.style.display='flex';stage.innerHTML='';lastUrl='';
+          overlay.innerHTML='<h1>Configuración inicial</h1><p>'+(st.pairing.remote_url||st.pairing.local_url)+'</p><p>AP sin Internet: '+st.pairing.ap_ssid+'</p>';
+          return setTimeout(tick,3000);
         }
-        if (data.fallback || !data.item) {
-          showFallback();
-          return setTimeout(tick, 6000);
+        if(d.fallback||!d.item){
+          overlay.style.display='flex';
+          overlay.innerHTML='<h1>Escena de respaldo offline</h1><p>Esperando reconexión o próxima franja.</p>';
+          return setTimeout(tick,4000);
         }
-        overlay.style.display = 'none';
-        const item = data.item;
+        overlay.style.display='none';
+        const item=d.item, rel=c.reload_seq!==undefined&&c.reload_seq!==lastReload;
+        if((c.paused||c.mode==='url')&&lastUrl===item.play_url&&!rel) return setTimeout(tick,2500);
+        lastUrl=item.play_url;lastReload=c.reload_seq??lastReload;
         let el;
-        if (item.type === 'video') {
-          el = document.createElement('video');
-          el.src = item.play_url;
-          el.autoplay = true;
-          el.muted = item.muted !== false;
-          el.playsInline = true;
-        } else if (item.type === 'image') {
-          el = document.createElement('img');
-          el.src = item.play_url;
-        } else {
-          el = document.createElement('iframe');
-          el.src = item.play_url;
-        }
-        el.className = 'layer';
-        stage.appendChild(el);
-        requestAnimationFrame(() => el.classList.add('visible'));
-        setTimeout(() => {
-          Array.from(stage.children).slice(0, -1).forEach((old) => old.remove());
-        }, 550);
-        setTimeout(tick, Math.max(4, item.duration_sec || 12) * 1000);
-      } catch {
-        showFallback();
-        setTimeout(tick, 5000);
-      }
+        if(item.type==='video'){el=document.createElement('video');el.src=item.play_url;el.autoplay=true;el.muted=c.muted!==false;el.playsInline=true;}
+        else if(item.type==='image'){el=document.createElement('img');el.src=item.play_url;}
+        else{el=document.createElement('iframe');el.src=item.play_url;el.setAttribute('referrerpolicy','no-referrer');}
+        el.className='layer';stage.appendChild(el);requestAnimationFrame(()=>el.classList.add('visible'));
+        setTimeout(()=>Array.from(stage.children).slice(0,-1).forEach(x=>x.remove()),550);
+        setTimeout(tick,c.mode==='url'?3000:Math.max(4,item.duration_sec||12)*1000);
+      }catch{setTimeout(tick,5000);}
     }
     tick();
   </script>

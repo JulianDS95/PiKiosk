@@ -1,0 +1,6 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8"><style>
+body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:8vw;background:#0d6e52;color:#fff;font-family:system-ui,sans-serif;}
+h1{font-size:6vw;margin:0 0 2vw;}p{font-size:3.2vw;max-width:80vw;line-height:1.4;margin:0;}
+</style></head><body><h1 id="ht">Aviso importante</h1><p id="hb">Cargando…</p><script>
+fetch('/api/widgets').then(r=>r.json()).then(w=>{document.body.style.background=w.notice_bg||'#0d6e52';ht.textContent=w.notice_title||'Aviso';hb.textContent=w.notice_body||'';}).catch(()=>{});
+</script></body></html>

@@ -12,7 +12,6 @@ PRIORITY_WEIGHT = {
 
 
 def is_ntp_synced() -> bool:
-    """Comprueba timedatectl; si no existe, asume confiable solo si año >= 2025."""
     try:
         out = subprocess.check_output(
             ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
@@ -31,8 +30,6 @@ def _minutes(hhmm: str) -> int:
 def _rule_matches_now(rule: dict[str, Any], now_dt: datetime, clock_trusted: bool) -> bool:
     if not rule.get("enabled", True):
         return False
-
-    # Si no hay RTC ni NTP, solo ejecutar Agenda Base hasta recuperar hora confiable
     if not clock_trusted and rule.get("priority") != "base":
         return False
 
@@ -41,7 +38,6 @@ def _rule_matches_now(rule: dict[str, Any], now_dt: datetime, clock_trusted: boo
         if today_str < rule["start_date"] or today_str > rule["end_date"]:
             return False
 
-    # Python weekday(): lunes=0..domingo=6 -> convertir a 0=domingo..6=sábado
     js_day = (now_dt.weekday() + 1) % 7
     if js_day not in rule.get("days", []):
         return False
@@ -52,7 +48,6 @@ def _rule_matches_now(rule: dict[str, Any], now_dt: datetime, clock_trusted: boo
 
     if start_min <= end_min:
         return start_min <= cur_min < end_min
-    # Franja que cruza medianoche (ej. 22:00 -> 06:00)
     return cur_min >= start_min or cur_min < end_min
 
 
@@ -83,7 +78,9 @@ def evaluate_active_playlist(
             if not asset:
                 continue
             cached = cache_entries.get(aid)
-            if asset["type"] == "web":
+            if asset["type"] == "widget":
+                playlist.append({**asset, "play_url": asset["source_url"], "offline_ready": True})
+            elif asset["type"] == "web":
                 if online:
                     playlist.append({**asset, "play_url": asset["source_url"], "offline_ready": False})
                 else:

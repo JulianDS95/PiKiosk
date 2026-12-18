@@ -1,6 +1,4 @@
-"""Cliente WebSocket Relay saliente autenticado (alternativa propia a Cloudflare/Tailscale).
-Permite acceder al portal local detrás de NAT/CGNAT sin abrir puertos entrantes en el router.
-"""
+"""Cliente WebSocket Relay saliente autenticado (alternativa propia a Cloudflare/Tailscale)."""
 import asyncio
 import json
 import os
@@ -29,10 +27,10 @@ async def run_relay() -> None:
                         req_id = msg.get("id")
                         method = msg.get("method", "GET")
                         path = msg.get("path", "/api/health")
-                        # Permitir únicamente rutas /api/* o estáticos del portal
                         if ".." in path:
                             continue
-                        resp = await http.request(method, path, json=msg.get("body"))
+                        headers = msg.get("headers") or {}
+                        resp = await http.request(method, path, json=msg.get("body"), headers=headers)
                         await ws.send(json.dumps({
                             "id": req_id,
                             "status": resp.status_code,

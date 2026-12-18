@@ -3,65 +3,212 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
-  <title>Configuración · rpi-kiosk</title>
+  <title>PiKiosk · rpi-kiosk</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <h1>rpi-kiosk</h1>
-    <span id="connLabel" class="muted">Cargando estado…</span>
+    <div class="row-gap">
+      <span id="connLabel" class="muted small">Cargando…</span>
+      <button id="btnLogout" class="btn-secondary small" style="display:none;">Salir</button>
+    </div>
   </header>
+
+  <!-- Barra de autenticación con la contraseña real de la Raspberry Pi (PAM) -->
+  <div id="authBar" class="auth-banner">
+    <form id="loginForm" class="auth-form">
+      <strong class="small">Acceso con clave de la Raspberry Pi</strong>
+      <div class="row-2-auth">
+        <input id="loginUser" value="pi" placeholder="Usuario (ej. pi)" required />
+        <div class="pass-wrap">
+          <input id="loginPass" type="password" placeholder="Contraseña de la Pi" required />
+          <button type="button" class="btn-eye" data-toggle-pass="loginPass">Ver</button>
+        </div>
+      </div>
+      <button type="submit" class="btn-primary">Desbloquear cambios</button>
+      <p id="authMsg" class="muted small status-msg"></p>
+    </form>
+  </div>
 
   <nav class="tabs" role="tablist">
     <button data-tab="wifi" class="active">Wi-Fi</button>
+    <button data-tab="control">Control</button>
     <button data-tab="schedule">Agenda</button>
-    <button data-tab="cache">Caché</button>
-    <button data-tab="logs">Logs</button>
+    <button data-tab="system">Sistema</button>
+    <button data-tab="widgets">Widgets</button>
   </nav>
 
   <main>
+    <!-- Wi-Fi inline + ver/ocultar -->
     <section id="tab-wifi" class="panel active">
       <div class="row-between">
         <h2>Redes cercanas</h2>
         <button id="btnScan" class="btn-secondary">Escanear</button>
       </div>
+      <p class="muted small">Toca una red para escribir su contraseña ahí mismo.</p>
       <div id="wifiList" class="list"></div>
-      <form id="wifiForm" class="card">
-        <label>SSID seleccionado
-          <input id="wifiSsid" required placeholder="Nombre de red" />
+      <p id="wifiMsg" class="muted small status-msg"></p>
+    </section>
+
+    <!-- Control + página web con detección X-Frame-Options/CSP -->
+    <section id="tab-control" class="panel">
+      <h2>Control de reproducción</h2>
+      <div class="card">
+        <div class="row-between">
+          <div>
+            <p class="muted small" style="margin:0;">En pantalla ahora</p>
+            <strong id="nowPlayingTitle">Cargando…</strong>
+          </div>
+          <span id="playerBadge" class="small muted">—</span>
+        </div>
+        <div class="controls-grid">
+          <button type="button" class="btn-secondary" data-ctrl="prev">Anterior</button>
+          <button type="button" id="btnPlayPause" class="btn-primary" data-ctrl="pause">Pausar</button>
+          <button type="button" class="btn-secondary" data-ctrl="next">Siguiente</button>
+          <button type="button" id="btnMute" class="btn-secondary" data-ctrl="unmute">Audio</button>
+          <button type="button" class="btn-secondary" data-ctrl="reload">Recargar</button>
+          <button type="button" class="btn-danger" id="btnResetQr">QR</button>
+        </div>
+        <div class="mode-row">
+          <button type="button" class="btn-mode" data-mode="schedule">Agenda</button>
+          <button type="button" class="btn-mode" data-mode="url">Página web</button>
+          <button type="button" class="btn-mode" data-mode="pairing">Pantalla QR</button>
+        </div>
+      </div>
+
+      <form id="urlForm" class="card">
+        <h3 style="margin:0;font-size:15px;">Reproducir página web</h3>
+        <input id="webUrlInput" type="url" required placeholder="https://ejemplo.com/tablero" />
+        <input id="webTitleInput" type="text" placeholder="Título opcional" />
+        <div class="row-between">
+          <button type="button" id="btnProbeUrl" class="btn-secondary">Comprobar si bloquea iframe</button>
+          <span id="probeResult" class="muted small"></span>
+        </div>
+        <label class="inline-check">
+          <input id="webAddToSchedule" type="checkbox" checked />
+          Agregar también a la Agenda Base
         </label>
-        <label>Contraseña
-          <input id="wifiPass" type="password" placeholder="Dejar vacío si es abierta" />
-        </label>
-        <button type="submit" class="btn-primary">Probar y aplicar con rollback</button>
-        <p id="wifiMsg" class="muted small"></p>
+        <button type="submit" class="btn-primary">Reproducir página ahora</button>
+        <p id="ctrlMsg" class="muted small status-msg"></p>
       </form>
     </section>
 
+    <!-- Agenda visual + subida directa de archivos locales -->
     <section id="tab-schedule" class="panel">
-      <h2>Agenda y contenidos</h2>
-      <p class="muted small">Se guarda de forma atómica (fsync + rename) y se mantiene offline.</p>
+      <h2>Subir archivo y programar agenda</h2>
+      <div id="dropZone" class="dropzone">
+        <strong>Arrastra o elige un archivo local</strong>
+        <span class="muted small">MP4, WebM, JPG, PNG, WebP, MP3 o pack HTML .zip (se calcula SHA-256)</span>
+        <input id="uploadInput" type="file" accept=".mp4,.webm,.mkv,.mov,.jpg,.jpeg,.png,.webp,.gif,.zip,.mp3" />
+      </div>
+      <p id="uploadMsg" class="muted small status-msg"></p>
+
       <div id="scheduleList" class="list"></div>
-      <button id="btnSaveSchedule" class="btn-primary">Guardar y sincronizar caché</button>
-      <p id="schMsg" class="muted small"></p>
+      <div id="assetList" class="list"></div>
+      <button id="btnSaveSchedule" class="btn-primary" style="width:100%;margin-top:12px;">Guardar agenda atómica</button>
+      <p id="schMsg" class="muted small status-msg"></p>
     </section>
 
-    <section id="tab-cache" class="panel">
-      <h2>Estado de caché local</h2>
-      <div id="cacheSummary" class="card muted"></div>
+    <!-- Sistema: salud, captura HDMI, rotación, HDMI-CEC, reinicio, flota y OTA -->
+    <section id="tab-system" class="panel">
+      <h2>Salud, pantalla y flota</h2>
+      <div id="healthBox" class="card muted small">Cargando métricas…</div>
+
       <div class="card">
-        <h3>Re-emparejamiento / Reset QR</h3>
-        <input id="resetPin" type="password" placeholder="PIN de seguridad" />
-        <button id="btnResetQr" class="btn-danger">Mostrar QR en pantalla</button>
+        <div class="row-between">
+          <strong>Captura en vivo de pantalla HDMI</strong>
+          <button id="btnScreenshot" class="btn-secondary">Capturar ahora</button>
+        </div>
+        <img id="screenImg" alt="Captura HDMI" style="width:100%;border-radius:6px;display:none;" />
+        <p id="screenMsg" class="muted small"></p>
+      </div>
+
+      <form id="displayForm" class="card">
+        <strong>Rotación, HDMI-CEC y reinicio semanal</strong>
+        <div class="row-2">
+          <label>Rotación
+            <select id="dispRot">
+              <option value="0">0° (Horizontal)</option>
+              <option value="90">90° (Vertical)</option>
+              <option value="180">180° (Invertida)</option>
+              <option value="270">270° (Vertical izq.)</option>
+            </select>
+          </label>
+          <label>Escala
+            <input id="dispScale" type="number" step="0.1" min="0.5" max="2" value="1" />
+          </label>
+        </div>
+        <div class="row-2">
+          <label>Encender TV (CEC)
+            <input id="dispOn" type="time" value="07:00" />
+          </label>
+          <label>Apagar TV (CEC)
+            <input id="dispOff" type="time" value="22:00" />
+          </label>
+        </div>
+        <div class="row-2">
+          <label>Reinicio semanal
+            <select id="rebootDay">
+              <option value="-1">Desactivado</option>
+              <option value="0">Domingo</option>
+              <option value="1">Lunes</option>
+              <option value="3">Miércoles</option>
+              <option value="6">Sábado</option>
+            </select>
+          </label>
+          <label>Hora reinicio
+            <input id="rebootTime" type="time" value="03:30" />
+          </label>
+        </div>
+        <div class="controls-grid">
+          <button type="submit" class="btn-primary">Aplicar ajustes</button>
+          <button type="button" id="btnCecOn" class="btn-secondary">TV ON</button>
+          <button type="button" id="btnCecOff" class="btn-secondary">TV OFF</button>
+        </div>
+      </form>
+
+      <div class="card">
+        <strong>Flota, OTA y mantenimiento</strong>
+        <div class="controls-grid">
+          <button type="button" id="btnExportFleet" class="btn-secondary">Exportar JSON</button>
+          <button type="button" id="btnOta" class="btn-secondary">Actualizar OTA</button>
+          <button type="button" id="btnRebootPi" class="btn-danger">Reiniciar Pi</button>
+        </div>
+        <p id="sysMsg" class="muted small status-msg"></p>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <strong>Logs acotados</strong>
+          <button id="btnRefreshLogs" class="btn-secondary">Actualizar</button>
+        </div>
+        <pre id="logsBox" class="logs"></pre>
       </div>
     </section>
 
-    <section id="tab-logs" class="panel">
-      <div class="row-between">
-        <h2>Registros acotados</h2>
-        <button id="btnRefreshLogs" class="btn-secondary">Actualizar</button>
+    <!-- Widgets locales offline -->
+    <section id="tab-widgets" class="panel">
+      <h2>Widgets locales offline</h2>
+      <p class="muted small">Se muestran sin necesidad de Internet.</p>
+      <div class="controls-grid">
+        <button type="button" class="btn-secondary" data-use-widget="/widgets/clock.html" data-widget-title="Reloj y Fecha">Usar Reloj</button>
+        <button type="button" class="btn-secondary" data-use-widget="/widgets/notice.html" data-widget-title="Aviso Urgente">Usar Aviso</button>
+        <button type="button" class="btn-secondary" data-use-widget="/widgets/menu.html" data-widget-title="Menú Offline">Usar Menú</button>
       </div>
-      <pre id="logsBox" class="logs"></pre>
+      <form id="widgetForm" class="card">
+        <label>Título del aviso
+          <input id="wNoticeTitle" />
+        </label>
+        <label>Texto del aviso
+          <input id="wNoticeBody" />
+        </label>
+        <label>Color de fondo
+          <input id="wNoticeBg" type="color" value="#0d6e52" />
+        </label>
+        <button type="submit" class="btn-primary">Guardar widgets offline</button>
+        <p id="widgetMsg" class="muted small status-msg"></p>
+      </form>
     </section>
   </main>
 

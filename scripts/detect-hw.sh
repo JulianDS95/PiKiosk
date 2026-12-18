@@ -7,7 +7,6 @@ ARCH="$(uname -m)"
 RAM_KB="$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
 RAM_MB="$((RAM_KB / 1024))"
 
-# Detectar familia
 FAMILY="pi4"
 case "${MODEL_RAW}" in
   *"Pi 2"*) FAMILY="pi2" ;;
@@ -17,7 +16,6 @@ case "${MODEL_RAW}" in
   *"Pi 5"*) FAMILY="pi5" ;;
 esac
 
-# Detectar servidor gráfico disponible
 DISPLAY_SERVER="drm"
 if [[ -n "${WAYLAND_DISPLAY:-}" ]] || pgrep -x labwc >/dev/null 2>&1 || pgrep -x wayfire >/dev/null 2>&1; then
   DISPLAY_SERVER="wayland"
@@ -25,7 +23,6 @@ elif [[ -n "${DISPLAY:-}" ]] || pgrep -x Xorg >/dev/null 2>&1; then
   DISPLAY_SERVER="x11"
 fi
 
-# Perfiles optimizados de video, memoria y navegador
 case "${FAMILY}" in
   pi2|zero2w)
     VIDEO_BACKEND="mpv_drm"
@@ -57,7 +54,6 @@ case "${FAMILY}" in
     ;;
 esac
 
-# Si hay <= 600 MB RAM (Pi 3 A+ / Zero 2 W), forzar modo ultraligero sin compositor
 if [[ "${RAM_MB}" -le 600 ]]; then
   VIDEO_BACKEND="mpv_drm"
   CHROMIUM_EXTRA="--enable-low-end-device-mode --disable-gpu-compositing --js-flags=--max-old-space-size=192"
@@ -74,15 +70,4 @@ jq -n \
   --arg max_res "${MAX_RES}" \
   --argjson cache_rec_mb "${CACHE_REC_MB}" \
   --arg chromium_extra "${CHROMIUM_EXTRA}" \
-  '{
-    model: $model,
-    family: $family,
-    arch: $arch,
-    ram_mb: $ram_mb,
-    display_server: $display_server,
-    video_backend: $video_backend,
-    mpv_hwdec: $mpv_hwdec,
-    max_res: $max_res,
-    cache_rec_mb: $cache_rec_mb,
-    chromium_extra: $chromium_extra
-  }'
+  '{model:$model,family:$family,arch:$arch,ram_mb:$ram_mb,display_server:$display_server,video_backend:$video_backend,mpv_hwdec:$mpv_hwdec,max_res:$max_res,cache_rec_mb:$cache_rec_mb,chromium_extra:$chromium_extra}'

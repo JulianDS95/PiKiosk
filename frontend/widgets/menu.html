@@ -1,0 +1,6 @@
+<!doctype html><html lang="es"><head><meta charset="utf-8"><style>
+body{margin:0;padding:6vw;background:#0f172a;color:#f8fafc;font-family:system-ui,sans-serif;}
+h1{font-size:4.5vw;margin:0 0 3vw;color:#5eead4;}.row{display:flex;justify-content:space-between;padding:2vw 0;border-bottom:1px solid #334155;font-size:3vw;}
+</style></head><body><h1 id="mt">Menú</h1><div id="list"></div><script>
+fetch('/api/widgets').then(r=>r.json()).then(w=>{mt.textContent=w.menu_title||'Menú';list.innerHTML=(w.menu_items||[]).map(i=>'<div class="row"><span>'+i.name+'</span><strong>'+i.price+'</strong></div>').join('');}).catch(()=>{});
+</script></body></html>

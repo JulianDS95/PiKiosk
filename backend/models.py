@@ -6,24 +6,64 @@ from pydantic import BaseModel, Field, field_validator
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
+class LoginRequest(BaseModel):
+    username: str = Field(default="pi", min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=256)
+
+
 class WifiConnectRequest(BaseModel):
     ssid: str = Field(..., min_length=1, max_length=64)
     password: str = Field(default="", max_length=128)
 
 
 class ResetPairingRequest(BaseModel):
-    pin: str = Field(..., min_length=4, max_length=32)
     source: str = Field(default="web")
+
+
+class UrlProbeRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=1024)
+
+    @field_validator("url")
+    @classmethod
+    def check_http_url(cls, value: str) -> str:
+        if not (value.startswith("https://") or value.startswith("http://")):
+            raise ValueError("La URL debe comenzar con http:// o https://")
+        return value
+
+
+class DisplaySettingsRequest(BaseModel):
+    rotation: Literal[0, 90, 180, 270] = 0
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    cec_enabled: bool = True
+    display_on_time: str = Field(default="07:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    display_off_time: str = Field(default="22:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    power_action: Literal["none", "on", "off"] = "none"
+    weekly_reboot_day: int = Field(default=0, ge=-1, le=6)
+    weekly_reboot_time: str = Field(default="03:30", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+class WidgetMenuItem(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    price: str = Field(..., min_length=1, max_length=24)
+
+
+class WidgetStateRequest(BaseModel):
+    notice_title: str = Field(default="Aviso importante", max_length=80)
+    notice_body: str = Field(default="", max_length=400)
+    notice_bg: str = Field(default="#0D6E52", pattern=r"^#[0-9a-fA-F]{6}$")
+    menu_title: str = Field(default="Menú y tarifas", max_length=80)
+    menu_items: list[WidgetMenuItem] = Field(default_factory=list)
 
 
 class AssetItem(BaseModel):
     id: str
     title: str = Field(..., min_length=1, max_length=120)
-    type: Literal["video", "image", "web", "html_pack", "audio"]
-    source_url: str = Field(..., min_length=4, max_length=1024)
+    type: Literal["video", "image", "web", "html_pack", "audio", "widget"]
+    source_url: str = Field(..., min_length=1, max_length=1024)
     duration_sec: int = Field(default=15, ge=3, le=3600)
     sha256: str = Field(default="")
     muted: bool = True
+    embed_mode: Literal["iframe", "chromium_native"] = "iframe"
 
     @field_validator("id")
     @classmethod
@@ -35,8 +75,14 @@ class AssetItem(BaseModel):
     @field_validator("source_url")
     @classmethod
     def check_url(cls, value: str) -> str:
-        if not (value.startswith("https://") or value.startswith("http://") or value.startswith("/cache/")):
-            raise ValueError("Solo se permiten URLs http(s) o rutas /cache/ locales.")
+        if not (
+            value.startswith("https://")
+            or value.startswith("http://")
+            or value.startswith("/cache/")
+            or value.startswith("/packs/")
+            or value.startswith("/widgets/")
+        ):
+            raise ValueError("Solo se permiten URLs http(s) o rutas /cache/, /packs/ o /widgets/.")
         return value
 
 
@@ -56,3 +102,22 @@ class ScheduleRule(BaseModel):
 class ScheduleBundle(BaseModel):
     assets: list[AssetItem]
     schedules: list[ScheduleRule]
+
+
+class PlayerControlRequest(BaseModel):
+    action: Literal["play", "pause", "prev", "next", "mute", "unmute", "reload", "set_mode", "set_url"]
+    mode: Literal["schedule", "url", "pairing"] | None = None
+    url: str | None = Field(default=None, max_length=1024)
+    title: str | None = Field(default=None, max_length=120)
+    embed_mode: Literal["iframe", "chromium_native"] = "iframe"
+    add_to_schedule: bool = False
+    duration_sec: int = Field(default=20, ge=3, le=3600)
+
+    @field_validator("url")
+    @classmethod
+    def check_manual_url(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return value
+        if not (value.startswith("https://") or value.startswith("http://") or value.startswith("/widgets/")):
+            raise ValueError("La URL debe comenzar con http://, https:// o /widgets/")
+        return value

@@ -1,21 +1,41 @@
 {
   "device_id": "kiosk-lobby-01",
+  "group_tag": "sucursal-central",
   "hostname": "rpi-kiosk",
   "http_port": 8080,
   "timezone": "America/Argentina/Buenos_Aires",
+  "auth": {
+    "method": "system_password_pam",
+    "allowed_users": [
+      "pi",
+      "pi",
+      "kiosk"
+    ],
+    "session_ttl_seconds": 3600
+  },
   "hardware": {
     "model_override": "auto",
     "display_server_override": "auto",
     "playback_mode": "hybrid_auto",
     "audio_autoplay": false
   },
+  "display": {
+    "rotation": 0,
+    "scale": 1,
+    "cec_enabled": true,
+    "on_time": "07:00",
+    "off_time": "22:00"
+  },
+  "maintenance": {
+    "weekly_reboot_day": 0,
+    "weekly_reboot_time": "03:30",
+    "ota_repo_url": "https://github.com/JulianDS95/PiKiosk.git"
+  },
   "pairing": {
     "tunnel_mode": "cloudflare_quick",
     "relay_url": "wss://relay.ejemplo.org/v1/device",
     "cloudflare_hostname": "kiosk-01.ejemplo.org",
     "token_ttl_seconds": 600,
-    "reset_pin_hash": "sha256:REEMPLAZAR_CON_install.sh",
-    "reset_pin_default_note": "482910",
     "gpio_reset_pin": 17,
     "gpio_hold_seconds": 5
   },

@@ -1,6 +1,7 @@
-"""Motor de caché offline persistente: SHA-256, cuota LRU, packs HTML estáticos y manifiesto atómico."""
+"""Motor de caché offline persistente: SHA-256, subida local, cuota LRU y packs HTML sin Zip-Slip."""
 import hashlib
 import os
+import re
 import shutil
 import time
 import zipfile
@@ -8,6 +9,8 @@ from pathlib import Path
 from typing import Any
 import httpx
 from storage import BoundedJsonLogger, read_json_safe, write_json_atomic
+
+ALLOWED_UPLOAD_EXTS = {".mp4", ".webm", ".mkv", ".mov", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".zip", ".mp3"}
 
 
 class CacheEngine:
@@ -39,9 +42,7 @@ class CacheEngine:
             self._total_cached_bytes() + incoming_bytes > self.max_bytes
             or self._disk_free_bytes() - incoming_bytes < self.min_free_bytes
         ):
-            candidates = [
-                (k, v) for k, v in entries.items() if k not in pinned_ids
-            ]
+            candidates = [(k, v) for k, v in entries.items() if k not in pinned_ids]
             if not candidates:
                 break
             candidates.sort(key=lambda kv: kv[1].get("last_used_ts", 0))
@@ -79,14 +80,81 @@ class CacheEngine:
                     raise ValueError("ZIP inválido: intento de path traversal bloqueado.")
                 zf.extract(member, dest_dir)
 
+    async def save_uploaded_file(self, filename: str, upload_file) -> dict[str, Any]:
+        ext = Path(filename).suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTS:
+            raise ValueError(f"Extensión no permitida: {ext}")
+        slug = re.sub(r"[^a-zA-Z0-9_-]", "-", Path(filename).stem)[:40].strip("-") or "medio"
+        asset_id = f"up-{slug}-{int(time.time())}"
+        part_path = self.tmp_dir / f"{asset_id}.part"
+        final_path = self.cache_dir / f"{asset_id}{ext}"
+
+        self._evict_lru_if_needed(incoming_bytes=25 * 1024 * 1024, pinned_ids=set())
+        digest = hashlib.sha256()
+        size_bytes = 0
+        with part_path.open("wb") as fh:
+            while True:
+                chunk = await upload_file.read(262144)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+                size_bytes += len(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        os.replace(part_path, final_path)
+        sha256 = digest.hexdigest()
+        asset_type = (
+            "html_pack" if ext == ".zip"
+            else "video" if ext in {".mp4", ".webm", ".mkv", ".mov"}
+            else "audio" if ext == ".mp3"
+            else "image"
+        )
+        local_url = f"/cache/{final_path.name}"
+        if asset_type == "html_pack":
+            self._extract_html_pack_safe(final_path, self.packs_dir / asset_id)
+            local_url = f"/packs/{asset_id}/index.html"
+
+        self.manifest.setdefault("entries", {})[asset_id] = {
+            "local_path": str(final_path),
+            "local_url": local_url,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+            "verified": True,
+            "last_used_ts": int(time.time()),
+        }
+        self._save()
+        self.logger.log("INFO", "cache", f"Archivo subido y verificado SHA-256: {asset_id} ({size_bytes} B)")
+        return {
+            "id": asset_id,
+            "title": Path(filename).stem,
+            "type": asset_type,
+            "local_url": local_url,
+            "size_bytes": size_bytes,
+            "sha256": sha256,
+        }
+
+    def remove_entry(self, asset_id: str) -> None:
+        entry = self.manifest.get("entries", {}).pop(asset_id, None)
+        if not entry:
+            return
+        local_path = Path(entry.get("local_path", ""))
+        if local_path.exists():
+            local_path.unlink(missing_ok=True)
+        pack_dir = self.packs_dir / asset_id
+        if pack_dir.exists():
+            shutil.rmtree(pack_dir, ignore_errors=True)
+        self._save()
+
     async def sync_asset(self, asset: dict[str, Any], pinned_ids: set[str]) -> dict[str, Any]:
         asset_id = asset["id"]
         asset_type = asset["type"]
         source_url = asset["source_url"]
         expected_sha = asset.get("sha256", "").strip()
 
-        if asset_type == "web":
-            return {"status": "remote_only", "local_url": source_url}
+        if asset_type in {"web", "widget"} or source_url.startswith("/cache/") or source_url.startswith("/packs/"):
+            return {"status": "local_or_remote", "local_url": source_url}
 
         self._evict_lru_if_needed(incoming_bytes=20 * 1024 * 1024, pinned_ids=pinned_ids)
         ext = os.path.splitext(source_url.split("?")[0])[1] or (".zip" if asset_type == "html_pack" else ".bin")
@@ -114,8 +182,7 @@ class CacheEngine:
             local_url = f"/cache/{final_path.name}"
 
             if asset_type == "html_pack":
-                pack_dir = self.packs_dir / asset_id
-                self._extract_html_pack_safe(final_path, pack_dir)
+                self._extract_html_pack_safe(final_path, self.packs_dir / asset_id)
                 local_url = f"/packs/{asset_id}/index.html"
 
             self.manifest.setdefault("entries", {})[asset_id] = {
