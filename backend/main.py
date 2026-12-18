@@ -3,16 +3,18 @@
 - Subida local de medios con SHA-256, detección automática de X-Frame-Options/CSP, control de reproducción,
   captura de pantalla en vivo, rotación/HDMI-CEC, salud del sistema, widgets offline, clonado de flota y OTA.
 """
+import io
 import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from auth import (
@@ -70,11 +72,6 @@ cache = CacheEngine(
 
 app = FastAPI(title="PiKiosk", version="2.0.0")
 
-PAIRING_STATE = {
-    "pairing_required": not SCHEDULE_PATH.exists(),
-    "token": secrets.token_urlsafe(18),
-    "expires_at": int(time.time()) + cfg.get("pairing", {}).get("token_ttl_seconds", 600),
-}
 PLAYER_STATE = read_json_safe(PLAYER_STATE_PATH, {
     "mode": "schedule",
     "manual_url": "",
@@ -84,6 +81,12 @@ PLAYER_STATE = read_json_safe(PLAYER_STATE_PATH, {
     "muted": not bool(cfg.get("hardware", {}).get("audio_autoplay", False)),
     "reload_seq": 0,
 })
+_has_saved_url = PLAYER_STATE.get("mode") == "url" and bool(PLAYER_STATE.get("manual_url"))
+PAIRING_STATE = {
+    "pairing_required": (not SCHEDULE_PATH.exists()) and (not _has_saved_url),
+    "token": secrets.token_urlsafe(18),
+    "expires_at": int(time.time()) + cfg.get("pairing", {}).get("token_ttl_seconds", 600),
+}
 DISPLAY_SETTINGS = read_json_safe(DISPLAY_STATE_PATH, {
     "rotation": cfg.get("display", {}).get("rotation", 0),
     "scale": 1.0,
@@ -116,10 +119,76 @@ def _run_json_cmd(cmd: list[str], timeout: int = 25) -> dict:
         return {"ok": False, "error": str(exc)}
 
 
+def _detect_local_ip(wifi_ip: str = "") -> str:
+    candidate = (wifi_ip or "").strip()
+    if candidate and not candidate.startswith("127."):
+        return candidate
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.5)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        sock.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True, timeout=2).strip()
+        for part in out.split():
+            if "." in part and not part.startswith("127."):
+                return part
+    except Exception:
+        pass
+    return "192.168.42.1"
+
+
+def _build_pairing_info(wifi: dict | None = None) -> dict:
+    _renew_token_if_needed()
+    if wifi is None:
+        wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+    tunnel = read_json_safe(TUNNEL_STATE, {"status": "stopped", "public_url": ""})
+    local_ip = _detect_local_ip(str(wifi.get("ip") or ""))
+    port = int(cfg.get("http_port", 8080))
+    local_base_url = f"http://{local_ip}:{port}"
+    local_url = f"{local_base_url}/?t={PAIRING_STATE['token']}"
+    remote_url = f"{tunnel['public_url']}/?t={PAIRING_STATE['token']}" if tunnel.get("public_url") else ""
+    return {
+        "pairing_required": PAIRING_STATE["pairing_required"],
+        "hostname": cfg.get("hostname", "rpi-kiosk"),
+        "ip": local_ip,
+        "port": port,
+        "online": bool(wifi.get("online", False)),
+        "local_base_url": local_base_url,
+        "qr_url": remote_url or local_base_url,
+        "local_url": local_url,
+        "remote_url": remote_url,
+        "ap_ssid": cfg.get("ap_fallback", {}).get("ssid", "RPi-Kiosk-Setup"),
+        "expires_at": PAIRING_STATE["expires_at"],
+    }
+
+
 def _renew_token_if_needed() -> None:
     if int(time.time()) >= PAIRING_STATE["expires_at"]:
         PAIRING_STATE["token"] = secrets.token_urlsafe(18)
         PAIRING_STATE["expires_at"] = int(time.time()) + cfg.get("pairing", {}).get("token_ttl_seconds", 600)
+
+
+def _ensure_base_schedule(bundle: dict) -> dict:
+    if not bundle.get("schedules"):
+        bundle["schedules"] = [{
+            "id": "sch-base",
+            "name": "Agenda Base",
+            "priority": "base",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "start_time": "00:00",
+            "end_time": "23:59",
+            "start_date": "2026-01-01",
+            "end_date": "2035-12-31",
+            "enabled": True,
+            "asset_ids": [],
+        }]
+    return bundle
 
 
 # --- Autenticación con la clave real de la Raspberry Pi (PAM) ---
@@ -188,40 +257,62 @@ def system_health():
     }
 
 
+@app.get("/api/pairing/qr.svg")
+def pairing_qr_svg():
+    pairing = _build_pairing_info()
+    target_url = pairing["qr_url"]
+    try:
+        import qrcode
+        import qrcode.image.svg
+
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=12,
+            border=2,
+        )
+        qr.add_data(target_url)
+        qr.make(fit=True)
+        img = qr.make_image(image_factory=qrcode.image.svg.SvgPathImage)
+        buf = io.BytesIO()
+        img.save(buf)
+        svg_bytes = buf.getvalue()
+        return Response(content=svg_bytes, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        logger.log("WARN", "player", f"No se pudo generar QR SVG: {exc}")
+        fallback_svg = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 280">'
+            f'<rect width="280" height="280" fill="#ffffff"/>'
+            f'<text x="140" y="132" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#0f172a">Abre en tu navegador:</text>'
+            f'<text x="140" y="156" text-anchor="middle" font-family="monospace" font-size="13" font-weight="bold" fill="#0d6e52">{target_url}</text>'
+            f'</svg>'
+        )
+        return Response(content=fallback_svg, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/status")
 def status():
-    _renew_token_if_needed()
     hw = read_json_safe(HW_PROFILE_PATH, {})
     tunnel = read_json_safe(TUNNEL_STATE, {"status": "stopped", "public_url": ""})
     wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+    pairing = _build_pairing_info(wifi)
     bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
     evaluated = evaluate_active_playlist(
         bundle,
         cache.manifest.get("entries", {}),
         cfg.get("timezone", "America/Argentina/Buenos_Aires"),
-        bool(wifi.get("online", False)),
+        pairing["online"],
     )
-    local_ip = wifi.get("ip") or "192.168.42.1"
-    port = cfg.get("http_port", 8080)
-    local_url = f"http://{local_ip}:{port}/?t={PAIRING_STATE['token']}"
-    remote_url = f"{tunnel['public_url']}/?t={PAIRING_STATE['token']}" if tunnel.get("public_url") else ""
 
     return {
         "device_id": cfg.get("device_id"),
         "group_tag": cfg.get("group_tag", ""),
         "auth_users": ALLOWED_USERS,
         "hardware": hw,
-        "wifi": wifi,
+        "wifi": {**wifi, "ip": pairing["ip"], "online": pairing["online"]},
         "tunnel": tunnel,
         "display": DISPLAY_SETTINGS,
-        "pairing": {
-            "pairing_required": PAIRING_STATE["pairing_required"],
-            "qr_url": remote_url or local_url,
-            "local_url": local_url,
-            "remote_url": remote_url,
-            "ap_ssid": cfg.get("ap_fallback", {}).get("ssid", "RPi-Kiosk-Setup"),
-            "expires_at": PAIRING_STATE["expires_at"],
-        },
+        "pairing": pairing,
         "cache": {
             "count": len(cache.manifest.get("entries", {})),
             "used_mb": round(cache._total_cached_bytes() / (1024 * 1024), 2),
@@ -232,30 +323,41 @@ def status():
 
 
 # --- Detección automática X-Frame-Options / CSP ---
-@app.post("/api/url/probe")
-async def probe_url(body: UrlProbeRequest, _user: str = Depends(require_auth)):
+async def _probe_url_headers(url: str) -> dict:
+    if url.startswith("/widgets/") or url.startswith("/packs/") or url.startswith("/cache/"):
+        return {
+            "ok": True,
+            "embed_mode": "iframe",
+            "iframe_blocked": False,
+            "reason": "Contenido local compatible con vista embebida.",
+        }
     blocked = False
     reason = "Compatible con vista embebida (iframe)."
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=6.0) as client:
-            resp = await client.head(body.url)
-            if resp.status_code >= 400:
-                resp = await client.get(body.url)
+        async with httpx.AsyncClient(follow_redirects=True, timeout=6.0, verify=False) as client:
+            resp = await client.head(url)
+            if resp.status_code >= 400 or resp.status_code == 405:
+                resp = await client.get(url)
             xfo = resp.headers.get("x-frame-options", "").lower()
             csp = resp.headers.get("content-security-policy", "").lower()
             if "deny" in xfo or "sameorigin" in xfo:
                 blocked = True
-                reason = f"Bloquea iframe (X-Frame-Options: {xfo}). Se abrirá en ventana nativa de Chromium."
+                reason = f"Bloquea iframe (X-Frame-Options: {xfo}). Se abrirá en navegador nativo."
             elif "frame-ancestors" in csp and "'none'" in csp:
                 blocked = True
-                reason = "Bloquea iframe (CSP frame-ancestors 'none'). Se abrirá en ventana nativa de Chromium."
+                reason = "Bloquea iframe (CSP frame-ancestors 'none'). Se abrirá en navegador nativo."
             elif "frame-ancestors" in csp and "*" not in csp:
                 blocked = True
-                reason = "CSP restringe frame-ancestors. Recomendado abrir en ventana nativa de Chromium."
+                reason = "CSP restringe frame-ancestors. Se abrirá en navegador nativo."
     except Exception as exc:
-        reason = f"No se pudo verificar cabeceras ({exc}). Se probará modo Chromium nativo por seguridad."
+        reason = f"No se pudo verificar cabeceras ({exc}). Se abrirá en navegador nativo por seguridad."
         blocked = True
     return {"ok": True, "embed_mode": "chromium_native" if blocked else "iframe", "iframe_blocked": blocked, "reason": reason}
+
+
+@app.post("/api/url/probe")
+async def probe_url(body: UrlProbeRequest, _user: str = Depends(require_auth)):
+    return await _probe_url_headers(body.url)
 
 
 # --- Control de reproducción ---
@@ -265,8 +367,9 @@ def player_state():
 
 
 @app.post("/api/player/control")
-def player_control(body: PlayerControlRequest, _user: str = Depends(require_auth)):
+async def player_control(body: PlayerControlRequest, _user: str = Depends(require_auth)):
     act = body.action
+    probe_info = None
     if act == "pause":
         PLAYER_STATE["paused"] = True
     elif act == "play":
@@ -287,14 +390,50 @@ def player_control(body: PlayerControlRequest, _user: str = Depends(require_auth
     elif act == "set_mode" and body.mode:
         PLAYER_STATE["mode"] = body.mode
         PAIRING_STATE["pairing_required"] = (body.mode == "pairing")
+        if body.mode == "schedule":
+            PLAYER_STATE["paused"] = False
+        PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+    elif act == "play_asset" and body.asset_id:
+        bundle = _ensure_base_schedule(read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []}))
+        exists = any(a.get("id") == body.asset_id for a in bundle.get("assets", []))
+        if not exists:
+            raise HTTPException(status_code=404, detail="Contenido no encontrado.")
+        base_rule = bundle["schedules"][0]
+        if body.asset_id not in base_rule.get("asset_ids", []):
+            base_rule.setdefault("asset_ids", []).append(body.asset_id)
+            write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
+        wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+        evaluated = evaluate_active_playlist(
+            bundle,
+            cache.manifest.get("entries", {}),
+            cfg.get("timezone", "America/Argentina/Buenos_Aires"),
+            bool(wifi.get("online", False)),
+        )
+        pl = evaluated["playlist"]
+        target_idx = next((i for i, item in enumerate(pl) if item.get("id") == body.asset_id), 0)
+        PLAYLIST_CURSOR["index"] = target_idx
+        PLAYER_STATE["mode"] = "schedule"
+        PLAYER_STATE["paused"] = False
+        PAIRING_STATE["pairing_required"] = False
+        PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
     elif act == "set_url":
         url = (body.url or "").strip()
         if not url:
             raise HTTPException(status_code=400, detail="Ingresa una URL válida.")
+        if not (url.startswith("http://") or url.startswith("https://") or url.startswith("/widgets/")):
+            url = "https://" + url
         title = (body.title or url).strip()
+
+        resolved_mode = body.embed_mode
+        if url.startswith("/widgets/"):
+            resolved_mode = "iframe"
+        elif resolved_mode != "chromium_native":
+            probe_info = await _probe_url_headers(url)
+            resolved_mode = probe_info["embed_mode"]
+
         PLAYER_STATE["manual_url"] = url
         PLAYER_STATE["manual_title"] = title
-        PLAYER_STATE["manual_embed_mode"] = body.embed_mode
+        PLAYER_STATE["manual_embed_mode"] = resolved_mode
         PLAYER_STATE["mode"] = "url"
         PLAYER_STATE["paused"] = False
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
@@ -311,7 +450,7 @@ def player_control(body: PlayerControlRequest, _user: str = Depends(require_auth
                 "duration_sec": body.duration_sec,
                 "sha256": "",
                 "muted": PLAYER_STATE["muted"],
-                "embed_mode": body.embed_mode,
+                "embed_mode": resolved_mode,
             })
             if not bundle.get("schedules"):
                 bundle["schedules"] = [{
@@ -331,19 +470,29 @@ def player_control(body: PlayerControlRequest, _user: str = Depends(require_auth
             write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
 
     _save_player_state()
-    logger.log("INFO", "player", f"Control aplicado: {act}")
-    return {"ok": True, "state": PLAYER_STATE}
+    logger.log("INFO", "player", f"Control aplicado: {act} (mode={PLAYER_STATE.get('mode')}, embed={PLAYER_STATE.get('manual_embed_mode')})")
+    return {"ok": True, "state": PLAYER_STATE, "probe": probe_info}
 
 
 @app.get("/api/player/current")
-def player_current():
+def player_current(advance: bool = False):
     if PAIRING_STATE["pairing_required"] or PLAYER_STATE.get("mode") == "pairing":
-        return {"pairing_required": True, "item": None, "next_item": None, "control": PLAYER_STATE}
+        return {
+            "pairing_required": True,
+            "reason": "manual_pairing",
+            "pairing": _build_pairing_info(),
+            "item": None,
+            "next_item": None,
+            "playlist_length": 0,
+            "control": PLAYER_STATE,
+        }
 
     if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
         return {
             "pairing_required": False,
             "fallback": False,
+            "playlist_length": 1,
+            "index": 0,
             "control": PLAYER_STATE,
             "item": {
                 "id": "manual-url",
@@ -369,20 +518,31 @@ def player_current():
     )
     playlist = evaluated["playlist"]
     if not playlist:
-        return {"pairing_required": False, "fallback": True, "item": None, "next_item": None, "control": PLAYER_STATE}
+        return {
+            "pairing_required": True,
+            "reason": "no_content",
+            "pairing": _build_pairing_info(wifi),
+            "item": None,
+            "next_item": None,
+            "playlist_length": 0,
+            "control": PLAYER_STATE,
+        }
+
+    if advance and not PLAYER_STATE.get("paused", False) and len(playlist) > 1:
+        PLAYLIST_CURSOR["index"] = (PLAYLIST_CURSOR["index"] + 1) % len(playlist)
 
     idx = PLAYLIST_CURSOR["index"] % len(playlist)
     nxt = (idx + 1) % len(playlist)
     item = {**playlist[idx], "muted": PLAYER_STATE.get("muted", True)}
-    if not PLAYER_STATE.get("paused", False):
-        PLAYLIST_CURSOR["index"] = nxt
     cache.touch(item["id"])
     return {
         "pairing_required": False,
         "fallback": False,
+        "playlist_length": len(playlist),
+        "index": idx,
         "control": PLAYER_STATE,
         "item": item,
-        "next_item": playlist[nxt],
+        "next_item": playlist[nxt] if len(playlist) > 1 else None,
         "local_path": item.get("local_path", ""),
     }
 
@@ -395,34 +555,31 @@ async def upload_media(file: UploadFile = File(...), _user: str = Depends(requir
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+    bundle = _ensure_base_schedule(read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []}))
+    had_assets = len(bundle.get("assets", [])) > 0
     bundle.setdefault("assets", []).append({
         "id": saved["id"],
         "title": saved["title"],
         "type": saved["type"],
         "source_url": saved["local_url"],
-        "duration_sec": 15,
+        "duration_sec": 12 if saved["type"] == "image" else 15,
         "sha256": saved["sha256"],
-        "muted": True,
+        "muted": PLAYER_STATE.get("muted", True),
         "embed_mode": "iframe",
     })
-    if not bundle.get("schedules"):
-        bundle["schedules"] = [{
-            "id": "sch-base",
-            "name": "Agenda Base",
-            "priority": "base",
-            "days": [0, 1, 2, 3, 4, 5, 6],
-            "start_time": "00:00",
-            "end_time": "23:59",
-            "start_date": "2026-01-01",
-            "end_date": "2035-12-31",
-            "enabled": True,
-            "asset_ids": [saved["id"]],
-        }]
-    else:
-        bundle["schedules"][0].setdefault("asset_ids", []).append(saved["id"])
+    bundle["schedules"][0].setdefault("asset_ids", []).append(saved["id"])
     write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
-    return {"ok": True, "asset": saved}
+
+    # Si estaba esperando el primer contenido (QR) o en pausa de bienvenida, iniciar el loop de inmediato
+    if not had_assets or PAIRING_STATE.get("pairing_required") or PLAYER_STATE.get("mode") == "pairing":
+        PAIRING_STATE["pairing_required"] = False
+        PLAYER_STATE["mode"] = "schedule"
+        PLAYER_STATE["paused"] = False
+        PLAYLIST_CURSOR["index"] = max(0, len(bundle["schedules"][0]["asset_ids"]) - 1)
+        PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+        _save_player_state()
+
+    return {"ok": True, "asset": saved, "auto_started": not had_assets}
 
 
 @app.delete("/api/media/{asset_id}")
@@ -433,6 +590,10 @@ def delete_media(asset_id: str, _user: str = Depends(require_auth)):
         r["asset_ids"] = [aid for aid in r.get("asset_ids", []) if aid != asset_id]
     write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
     cache.remove_entry(asset_id)
+    if not bundle["assets"]:
+        PAIRING_STATE["pairing_required"] = True
+    PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+    _save_player_state()
     logger.log("INFO", "cache", f"Activo eliminado: {asset_id}")
     return {"ok": True}
 

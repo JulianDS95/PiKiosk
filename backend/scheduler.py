@@ -85,6 +85,13 @@ def evaluate_active_playlist(
                     playlist.append({**asset, "play_url": asset["source_url"], "offline_ready": False})
                 else:
                     skipped.append({"id": aid, "reason": "sin_red_y_url_remota"})
+            elif asset["source_url"].startswith("/cache/") or asset["source_url"].startswith("/packs/"):
+                playlist.append({
+                    **asset,
+                    "play_url": cached["local_url"] if cached else asset["source_url"],
+                    "local_path": cached.get("local_path", "") if cached else "",
+                    "offline_ready": True,
+                })
             elif cached and cached.get("verified"):
                 playlist.append({
                     **asset,

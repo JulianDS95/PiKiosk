@@ -1,86 +1,186 @@
 #!/usr/bin/env bash
-# Orquestador de pantalla completa real para rpi-kiosk-offline.
-# Soporta X11, Wayland/labwc, DRM/KMS, rotación, HDMI-CEC y apertura nativa para URLs con X-Frame-Options.
+# Orquestador de pantalla completa real para PiKiosk.
+# Soporta X11, Wayland/labwc, auto-arranque seguro al encender y cambio en vivo a URLs web nativas.
 set -euo pipefail
+
+# Evitar instancias duplicadas si arrancan systemd y autostart de escritorio a la vez
+LOCK_FILE="/tmp/rpi-kiosk-launcher.lock"
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+  echo "[*] Ya existe una instancia activa de kiosk-launcher.sh; saliendo."
+  exit 0
+fi
 
 CONFIG="${KIOSK_CONFIG:-/etc/rpi-kiosk/kiosk.json}"
 HW_PROFILE="${KIOSK_HW_PROFILE:-/etc/rpi-kiosk/hw-profile.json}"
-HTTP_PORT="$(jq -r '.http_port // 8080' "${CONFIG}")"
-DISPLAY_OVERRIDE="$(jq -r '.hardware.display_server_override // "auto"' "${CONFIG}")"
-PLAYBACK_MODE="$(jq -r '.hardware.playback_mode // "hybrid_auto"' "${CONFIG}")"
-AUDIO_AUTOPLAY="$(jq -r '.hardware.audio_autoplay // false' "${CONFIG}")"
+HTTP_PORT="$(jq -r '.http_port // 8080' "${CONFIG}" 2>/dev/null || echo "8080")"
+DISPLAY_OVERRIDE="$(jq -r '.hardware.display_server_override // "auto"' "${CONFIG}" 2>/dev/null || echo "auto")"
+PLAYBACK_MODE="$(jq -r '.hardware.playback_mode // "hybrid_auto"' "${CONFIG}" 2>/dev/null || echo "hybrid_auto")"
+AUDIO_AUTOPLAY="$(jq -r '.hardware.audio_autoplay // false' "${CONFIG}" 2>/dev/null || echo "false")"
 
-DISPLAY_SERVER="$(jq -r '.display_server // "x11"' "${HW_PROFILE}")"
+DISPLAY_SERVER="$(jq -r '.display_server // "x11"' "${HW_PROFILE}" 2>/dev/null || echo "x11")"
 [[ "${DISPLAY_OVERRIDE}" != "auto" ]] && DISPLAY_SERVER="${DISPLAY_OVERRIDE}"
-MPV_HWDEC="$(jq -r '.mpv_hwdec // "auto-safe"' "${HW_PROFILE}")"
-CHROMIUM_EXTRA="$(jq -r '.chromium_extra // ""' "${HW_PROFILE}")"
-FAMILY="$(jq -r '.family // "pi4"' "${HW_PROFILE}")"
+MPV_HWDEC="$(jq -r '.mpv_hwdec // "auto-safe"' "${HW_PROFILE}" 2>/dev/null || echo "auto-safe")"
+CHROMIUM_EXTRA="$(jq -r '.chromium_extra // ""' "${HW_PROFILE}" 2>/dev/null || echo "")"
 
 CHROME_BIN="$(command -v chromium || command -v chromium-browser || true)"
-TMP_PROFILE="/dev/shm/rpi-kiosk-chromium"
+if [[ -z "${CHROME_BIN}" ]]; then
+  echo "[!] No se encontró chromium ni chromium-browser instalado." >&2
+  exit 1
+fi
+
+USER_UID="$(id -u)"
+USER_HOME="${HOME:-/home/$(id -un)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${USER_UID}}"
+
+TMP_PROFILE="/dev/shm/rpi-kiosk-chromium-${USER_UID}"
 mkdir -p "${TMP_PROFILE}"
+
+detect_and_wait_display() {
+  local waited=0
+  while [[ "${waited}" -lt 45 ]]; do
+    # 1. Detectar socket Wayland activo (labwc / wayfire)
+    if [[ "${DISPLAY_OVERRIDE}" != "x11" && -d "${XDG_RUNTIME_DIR}" ]]; then
+      local wl_sock
+      wl_sock="$(find "${XDG_RUNTIME_DIR}" -maxdepth 1 -type s -name 'wayland-*' ! -name '*.lock' 2>/dev/null | head -n1 || true)"
+      if [[ -n "${wl_sock}" ]]; then
+        export WAYLAND_DISPLAY="$(basename "${wl_sock}")"
+        DISPLAY_SERVER="wayland"
+        echo "[*] Wayland detectado: WAYLAND_DISPLAY=${WAYLAND_DISPLAY} (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR})"
+        return 0
+      fi
+    fi
+
+    # 2. Detectar socket X11 activo (:0 o DISPLAY heredado)
+    if [[ -S /tmp/.X11-unix/X0 ]]; then
+      export DISPLAY="${DISPLAY:-:0}"
+      [[ -f "${USER_HOME}/.Xauthority" ]] && export XAUTHORITY="${USER_HOME}/.Xauthority"
+      DISPLAY_SERVER="x11"
+      echo "[*] X11 detectado: DISPLAY=${DISPLAY}"
+      return 0
+    fi
+
+    sleep 1
+    waited=$((waited + 1))
+  done
+  echo "[!] No se detectó sesión gráfica tras 45s; intentando fallback." >&2
+  return 1
+}
 
 disable_desktop_chrome() {
   if [[ "${DISPLAY_SERVER}" == "x11" ]]; then
-    export DISPLAY="${DISPLAY:-:0}"
     xset s off -dpms s noblank 2>/dev/null || true
     unclutter -idle 0.1 -root >/dev/null 2>&1 &
-    pkill -x dunst notify-osd lxpanel wf-panel-pi 2>/dev/null || true
+    pkill -x dunst notify-osd 2>/dev/null || true
   elif [[ "${DISPLAY_SERVER}" == "wayland" ]]; then
-    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-    pkill -x swayidle mako wf-panel-pi 2>/dev/null || true
+    pkill -x swayidle mako 2>/dev/null || true
     wlr-randr --output HDMI-A-1 --on 2>/dev/null || true
   fi
 }
 
 wait_for_api() {
-  for _ in $(seq 1 40); do
-    curl -fsS "http://127.0.0.1:${HTTP_PORT}/api/health" >/dev/null 2>&1 && return 0
+  for _ in $(seq 1 60); do
+    curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/health" >/dev/null 2>&1 && return 0
     sleep 0.5
   done
   return 1
 }
 
-launch_chromium_kiosk() {
+CHROME_PID=""
+stop_child() {
+  if [[ -n "${CHROME_PID}" ]] && kill -0 "${CHROME_PID}" 2>/dev/null; then
+    kill -TERM "${CHROME_PID}" 2>/dev/null || true
+    for _ in $(seq 1 10); do
+      kill -0 "${CHROME_PID}" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL "${CHROME_PID}" 2>/dev/null || true
+  fi
+  CHROME_PID=""
+}
+trap 'stop_child; exit 0' INT TERM EXIT
+
+start_chromium_bg() {
   local url="$1"
   local mute_flag="--mute-audio"
   [[ "${AUDIO_AUTOPLAY}" == "true" ]] && mute_flag=""
 
+  local wayland_flags=""
+  if [[ "${DISPLAY_SERVER}" == "wayland" ]]; then
+    wayland_flags="--ozone-platform=wayland --enable-features=UseOzonePlatform"
+  else
+    wayland_flags="--ozone-platform=x11"
+  fi
+
   local prefs="${TMP_PROFILE}/Default/Preferences"
   mkdir -p "$(dirname "${prefs}")"
   [[ -f "${prefs}" ]] && sed -i 's/"exited_cleanly":false/"exited_cleanly":true/g; s/"exit_type":"Crashed"/"exit_type":"Normal"/g' "${prefs}" || true
+  rm -f "${TMP_PROFILE}/SingletonLock" "${TMP_PROFILE}/SingletonSocket" "${TMP_PROFILE}/SingletonCookie" 2>/dev/null || true
 
+  echo "[*] Abriendo en Chromium kiosco: ${url}"
   # shellcheck disable=SC2086
-  exec "${CHROME_BIN}" --kiosk "${url}" \
+  "${CHROME_BIN}" --kiosk "${url}" \
     --user-data-dir="${TMP_PROFILE}" \
-    --disk-cache-dir="/dev/shm/rpi-kiosk-webcache" \
+    --disk-cache-dir="/dev/shm/rpi-kiosk-webcache-${USER_UID}" \
     --disk-cache-size=67108864 \
     --noerrdialogs --disable-infobars --disable-session-crashed-bubble \
     --disable-features=TranslateUI,OptimizationHints,MediaRouter \
-    --disable-notifications --overscroll-history-navigation=0 \
-    --no-first-run --check-for-update-interval=31536000 \
+    --disable-notifications --overscroll-history-navigation=0 --disable-pinch \
+    --no-first-run --no-default-browser-check --check-for-update-interval=31536000 \
     --password-store=basic --autoplay-policy=no-user-gesture-required ${mute_flag} \
-    ${CHROMIUM_EXTRA}
+    ${wayland_flags} ${CHROMIUM_EXTRA} &
+  CHROME_PID=$!
 }
 
+detect_and_wait_display || exit 1
 disable_desktop_chrome
-wait_for_api || echo "[!] API tardó en responder; cargando escena de respaldo."
+wait_for_api || echo "[!] API tardó en responder; cargando escena local de respaldo."
 
-# Si el ítem activo es una web que bloquea iframes (X-Frame-Options/CSP), abrirla nativa en Chromium
-CUR_JSON="$(curl -fsS "http://127.0.0.1:${HTTP_PORT}/api/player/current" || echo '{}')"
-EMBED_MODE="$(echo "${CUR_JSON}" | jq -r '.item.embed_mode // "iframe"')"
-DIRECT_URL="$(echo "${CUR_JSON}" | jq -r '.item.play_url // ""')"
+LOCAL_SCREEN="http://127.0.0.1:${HTTP_PORT}/kiosk-screen.html"
+ACTIVE_KEY=""
+ACTIVE_IS_NATIVE="0"
 
-if [[ "${PLAYBACK_MODE}" == "native_mpv" ]]; then
-  MEDIA_PATH="$(echo "${CUR_JSON}" | jq -r '.local_path // ""')"
-  if [[ -n "${MEDIA_PATH}" ]]; then
-    exec mpv --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
-      --cursor-autohide=always --hwdec="${MPV_HWDEC}" --loop-playlist=inf "${MEDIA_PATH}"
+while true; do
+  STATE_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/player/state" 2>/dev/null || echo '{}')"
+  MODE="$(echo "${STATE_JSON}" | jq -r '.mode // "schedule"')"
+  PAIRING_REQ="$(echo "${STATE_JSON}" | jq -r '.pairing_required // false')"
+  MANUAL_URL="$(echo "${STATE_JSON}" | jq -r '.manual_url // ""')"
+  EMBED_MODE="$(echo "${STATE_JSON}" | jq -r '.manual_embed_mode // "iframe"')"
+  RELOAD_SEQ="$(echo "${STATE_JSON}" | jq -r '.reload_seq // 0')"
+
+  if [[ "${PLAYBACK_MODE}" == "native_mpv" && "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" ]]; then
+    CUR_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/player/current" 2>/dev/null || echo '{}')"
+    MEDIA_PATH="$(echo "${CUR_JSON}" | jq -r '.local_path // ""')"
+    if [[ -n "${MEDIA_PATH}" && -f "${MEDIA_PATH}" ]]; then
+      stop_child
+      echo "[*] Reproduciendo en mpv nativo: ${MEDIA_PATH}"
+      mpv --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+        --cursor-autohide=always --hwdec="${MPV_HWDEC}" --loop-playlist=inf "${MEDIA_PATH}" || true
+      ACTIVE_KEY=""
+      continue
+    fi
   fi
-fi
 
-if [[ "${EMBED_MODE}" == "chromium_native" && -n "${DIRECT_URL}" ]]; then
-  launch_chromium_kiosk "${DIRECT_URL}"
-else
-  launch_chromium_kiosk "http://127.0.0.1:${HTTP_PORT}/kiosk-screen.html"
-fi
+  TARGET_URL="${LOCAL_SCREEN}"
+  IS_NATIVE="0"
+  if [[ "${PAIRING_REQ}" != "true" && "${MODE}" == "url" && -n "${MANUAL_URL}" && "${MANUAL_URL}" != /widgets/* && "${EMBED_MODE}" == "chromium_native" ]]; then
+    TARGET_URL="${MANUAL_URL}"
+    IS_NATIVE="1"
+  fi
+
+  # En modo nativo reiniciamos si cambia URL o reload_seq; en kiosk-screen.html solo si cambia modo (él mismo maneja recargas)
+  if [[ "${IS_NATIVE}" == "1" ]]; then
+    DESIRED_KEY="native|${TARGET_URL}|${RELOAD_SEQ}"
+  else
+    DESIRED_KEY="local|${TARGET_URL}"
+  fi
+
+  if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+    stop_child
+    ACTIVE_KEY="${DESIRED_KEY}"
+    ACTIVE_IS_NATIVE="${IS_NATIVE}"
+    start_chromium_bg "${TARGET_URL}"
+  fi
+
+  sleep 2
+done

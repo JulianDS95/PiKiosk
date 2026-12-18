@@ -1,6 +1,6 @@
 [Unit]
 Description=rpi-kiosk Fullscreen Display Orchestrator (X11 / Wayland / DRM)
-After=rpi-kiosk-api.service systemd-user-sessions.service
+After=rpi-kiosk-api.service systemd-user-sessions.service display-manager.service graphical.target
 Wants=rpi-kiosk-api.service
 
 [Service]
@@ -9,15 +9,16 @@ User=kiosk
 Group=kiosk
 Environment=KIOSK_CONFIG=/etc/rpi-kiosk/kiosk.json
 Environment=KIOSK_HW_PROFILE=/etc/rpi-kiosk/hw-profile.json
+Environment=DISPLAY=:0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
 ExecStart=/opt/rpi-kiosk/scripts/kiosk-launcher.sh
 Restart=always
-RestartSec=2
-WatchdogSec=60
+RestartSec=3
 StartLimitIntervalSec=120
-StartLimitBurst=10
+StartLimitBurst=15
 TimeoutStopSec=10
 StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=graphical.target multi-user.target

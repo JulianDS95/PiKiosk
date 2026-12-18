@@ -53,18 +53,30 @@ def clear_failures(client_ip: str) -> None:
     _FAILED_ATTEMPTS.pop(client_ip, None)
 
 
+def _is_user_allowed(username: str, allowed_users: list[str]) -> bool:
+    if not allowed_users or "*" in allowed_users or username in allowed_users:
+        try:
+            import pwd
+            info = pwd.getpwnam(username)
+            return info.pw_uid >= 1000 or username in allowed_users
+        except KeyError:
+            return False
+    return False
+
+
 def verify_pi_password(username: str, password: str, allowed_users: list[str]) -> bool:
     """Valida la contraseña contra PAM del sistema operativo Raspberry Pi OS sin almacenarla."""
+    username = username.strip()
     if not username or not password:
         return False
-    if allowed_users and username not in allowed_users:
+    if not _is_user_allowed(username, allowed_users):
         return False
     try:
         proc = subprocess.run(
             ["sudo", "-n", "/usr/bin/python3", VERIFY_SCRIPT, username],
             input=password.encode("utf-8"),
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=6,
             check=False,
         )

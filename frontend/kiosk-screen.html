@@ -4,47 +4,228 @@
   <meta charset="utf-8" />
   <title>PiKiosk Display</title>
   <style>
-    html,body{margin:0;width:100vw;height:100vh;overflow:hidden;background:#0f172a;color:#f8fafc;cursor:none;font-family:system-ui,sans-serif;}
-    .layer{position:fixed;inset:0;width:100%;height:100%;opacity:0;transition:opacity .45s ease;border:0;object-fit:cover;}
+    html,body{margin:0;width:100vw;height:100vh;overflow:hidden;background:#0f172a;color:#f8fafc;cursor:none;font-family:system-ui,-apple-system,sans-serif;}
+    #stage{position:fixed;inset:0;background:#0f172a;}
+    .layer{position:fixed;inset:0;width:100%;height:100%;opacity:0;transition:opacity .55s ease;border:0;object-fit:contain;background:#0f172a;will-change:opacity;}
     .layer.visible{opacity:1;}
-    .center{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;text-align:center;padding:40px;}
+    .audio-card{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;background:#0f172a;color:#f8fafc;}
+    #overlay{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:4vw;background:#0f172a;z-index:20;}
+    .pair-card{background:#fff;color:#0f172a;border-radius:18px;padding:40px 48px;display:flex;align-items:center;gap:44px;max-width:960px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.45);}
+    .qr-box{width:280px;height:280px;flex-shrink:0;background:#fff;border:2px solid #e2e8f0;border-radius:12px;display:flex;align-items:center;justify-content:center;padding:10px;}
+    .qr-box img{width:100%;height:100%;object-fit:contain;display:block;}
+    .pair-info{display:flex;flex-direction:column;gap:10px;min-width:0;}
+    .eyebrow{font-size:14px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#0d6e52;}
+    .pair-title{margin:0;font-size:32px;font-weight:700;line-height:1.15;}
+    .ip-label{font-size:14px;color:#64748b;margin-top:8px;}
+    .ip-value{font-size:40px;font-weight:800;font-family:ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;color:#0f172a;word-break:break-all;}
+    .url-line{font-size:20px;color:#0d6e52;font-weight:600;font-family:ui-monospace,SFMono-Regular,monospace;word-break:break-all;}
+    .hint{font-size:16px;color:#475569;margin-top:6px;line-height:1.4;}
+    .ap-note{font-size:14px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:10px;margin-top:6px;}
+    .msg-card{text-align:center;color:#f8fafc;display:flex;flex-direction:column;gap:12px;align-items:center;}
   </style>
 </head>
 <body>
   <div id="stage"></div>
-  <div id="overlay" class="center" style="display:none;"></div>
+  <div id="overlay"></div>
   <script>
-    const stage=document.getElementById('stage'),overlay=document.getElementById('overlay');
-    let lastUrl='',lastReload=-1;
-    async function tick(){
-      try{
-        const d=await (await fetch('/api/player/current')).json();
-        const c=d.control||{};
-        if(d.pairing_required){
-          const st=await (await fetch('/api/status')).json();
-          overlay.style.display='flex';stage.innerHTML='';lastUrl='';
-          overlay.innerHTML='<h1>Configuración inicial</h1><p>'+(st.pairing.remote_url||st.pairing.local_url)+'</p><p>AP sin Internet: '+st.pairing.ap_ssid+'</p>';
-          return setTimeout(tick,3000);
-        }
-        if(d.fallback||!d.item){
-          overlay.style.display='flex';
-          overlay.innerHTML='<h1>Escena de respaldo offline</h1><p>Esperando reconexión o próxima franja.</p>';
-          return setTimeout(tick,4000);
-        }
-        overlay.style.display='none';
-        const item=d.item, rel=c.reload_seq!==undefined&&c.reload_seq!==lastReload;
-        if((c.paused||c.mode==='url')&&lastUrl===item.play_url&&!rel) return setTimeout(tick,2500);
-        lastUrl=item.play_url;lastReload=c.reload_seq??lastReload;
-        let el;
-        if(item.type==='video'){el=document.createElement('video');el.src=item.play_url;el.autoplay=true;el.muted=c.muted!==false;el.playsInline=true;}
-        else if(item.type==='image'){el=document.createElement('img');el.src=item.play_url;}
-        else{el=document.createElement('iframe');el.src=item.play_url;el.setAttribute('referrerpolicy','no-referrer');}
-        el.className='layer';stage.appendChild(el);requestAnimationFrame(()=>el.classList.add('visible'));
-        setTimeout(()=>Array.from(stage.children).slice(0,-1).forEach(x=>x.remove()),550);
-        setTimeout(tick,c.mode==='url'?3000:Math.max(4,item.duration_sec||12)*1000);
-      }catch{setTimeout(tick,5000);}
+    const stage = document.getElementById('stage');
+    const overlay = document.getElementById('overlay');
+    let activeKey = '';
+    let activeType = '';
+    let activeEl = null;
+    let lastReload = -1;
+    let lastPairingKey = '';
+    let slideTimer = null;
+    let preloadImg = null;
+    let switching = false;
+
+    function clearSlideTimer() {
+      if (slideTimer) { clearTimeout(slideTimer); slideTimer = null; }
     }
-    tick();
+
+    function showPairing(p) {
+      clearSlideTimer();
+      const ip = p.ip || '192.168.42.1';
+      const baseUrl = p.local_base_url || ('http://' + ip + ':' + (p.port || 8080));
+      const qrUrl = p.qr_url || baseUrl;
+      const pKey = ip + '|' + qrUrl + '|' + (p.hostname || '') + '|' + (p.ap_ssid || '');
+      overlay.style.display = 'flex';
+      if (lastPairingKey === pKey) return;
+      lastPairingKey = pKey;
+      stage.innerHTML = '';
+      activeKey = '';
+      activeEl = null;
+      activeType = '';
+      overlay.innerHTML =
+        '<div class="pair-card">' +
+          '<div class="qr-box"><img src="/api/pairing/qr.svg?v=' + Date.now() + '" alt="Código QR de configuración" /></div>' +
+          '<div class="pair-info">' +
+            '<div class="eyebrow">PiKiosk · ' + (p.hostname || 'pikiosk') + '</div>' +
+            '<h1 class="pair-title">Escaneá el QR para cargar contenido</h1>' +
+            '<div class="ip-label">IP de este equipo</div>' +
+            '<div class="ip-value">' + ip + '</div>' +
+            '<div class="url-line">' + baseUrl + '</div>' +
+            '<div class="hint">Abrí esa dirección o escaneá el QR desde tu celular para subir imágenes, videos o una página web. Cuando cargues contenido empezará en loop automáticamente.</div>' +
+            (!p.online && p.ap_ssid ? '<div class="ap-note">Sin Internet: conéctate al Wi-Fi temporal <strong>' + p.ap_ssid + '</strong></div>' : '') +
+          '</div>' +
+        '</div>';
+    }
+
+    function preloadNext(nextItem) {
+      if (!nextItem || !nextItem.play_url) return;
+      if (nextItem.type === 'image') {
+        preloadImg = new Image();
+        preloadImg.src = nextItem.play_url;
+      }
+    }
+
+    function buildElement(item, isSingleLoop, muted) {
+      return new Promise((resolve) => {
+        let settled = false;
+        const done = (el) => { if (!settled) { settled = true; resolve(el); } };
+
+        if (item.type === 'video') {
+          const v = document.createElement('video');
+          v.src = item.play_url;
+          v.autoplay = true;
+          v.muted = muted;
+          v.playsInline = true;
+          v.preload = 'auto';
+          v.loop = isSingleLoop;
+          v.className = 'layer';
+          v.addEventListener('canplay', () => {
+            const pr = v.play();
+            if (pr && pr.catch) pr.catch(() => {});
+            done(v);
+          }, { once: true });
+          v.addEventListener('error', () => done(v), { once: true });
+          setTimeout(() => done(v), 4000);
+          v.load();
+        } else if (item.type === 'image') {
+          const img = document.createElement('img');
+          img.src = item.play_url;
+          img.className = 'layer';
+          img.decoding = 'async';
+          img.onload = () => {
+            if (img.decode) img.decode().catch(() => {}).finally(() => done(img));
+            else done(img);
+          };
+          img.onerror = () => done(img);
+          setTimeout(() => done(img), 3500);
+        } else if (item.type === 'audio') {
+          const wrap = document.createElement('div');
+          wrap.className = 'layer audio-card';
+          wrap.innerHTML = '<div class="eyebrow">Reproduciendo audio</div><h1 style="font-size:48px;margin:0;">' + (item.title || 'Audio') + '</h1>';
+          const a = document.createElement('audio');
+          a.src = item.play_url;
+          a.autoplay = true;
+          a.muted = muted;
+          a.loop = isSingleLoop;
+          wrap.appendChild(a);
+          wrap._audio = a;
+          done(wrap);
+        } else {
+          const fr = document.createElement('iframe');
+          fr.src = item.play_url;
+          fr.setAttribute('referrerpolicy', 'no-referrer');
+          fr.setAttribute('allow', 'autoplay; fullscreen');
+          fr.className = 'layer';
+          fr.addEventListener('load', () => done(fr), { once: true });
+          setTimeout(() => done(fr), 2500);
+        }
+      });
+    }
+
+    function scheduleAdvance(item, el, playlistLen, paused) {
+      clearSlideTimer();
+      if (paused || playlistLen <= 1) return;
+      if (item.type === 'video') {
+        el.onended = () => poll(true);
+        // Seguridad si un video no emite 'ended'
+        const fallbackMs = el.duration && isFinite(el.duration) && el.duration > 0
+          ? Math.min(300000, Math.ceil(el.duration * 1000) + 1500)
+          : Math.max(8, item.duration_sec || 30) * 1000;
+        slideTimer = setTimeout(() => poll(true), fallbackMs);
+      } else if (item.type === 'audio' && el._audio) {
+        el._audio.onended = () => poll(true);
+        slideTimer = setTimeout(() => poll(true), 300000);
+      } else {
+        slideTimer = setTimeout(() => poll(true), Math.max(3, item.duration_sec || 12) * 1000);
+      }
+    }
+
+    async function poll(advance) {
+      if (switching) return;
+      try {
+        const res = await fetch('/api/player/current' + (advance ? '?advance=true' : ''));
+        if (!res.ok) return;
+        const d = await res.json();
+        const c = d.control || {};
+
+        if (d.pairing_required || !d.item) {
+          showPairing(d.pairing || {});
+          return;
+        }
+
+        lastPairingKey = '';
+
+        const item = d.item;
+        const playlistLen = d.playlist_length || 1;
+        const muted = c.muted !== false;
+        const paused = !!c.paused;
+        const rel = c.reload_seq !== undefined && c.reload_seq !== lastReload;
+
+        if (item.embed_mode === 'chromium_native' && item.play_url && !item.play_url.startsWith('/widgets/')) {
+          clearSlideTimer();
+          overlay.style.display = 'flex';
+          overlay.innerHTML = '<div class="msg-card"><div class="eyebrow">PiKiosk</div><h1 style="margin:0;font-size:32px;">Abriendo página web…</h1><div class="url-line" style="color:#5eead4;">' + item.play_url + '</div></div>';
+          return;
+        }
+
+        const key = item.id + '|' + item.play_url + '|' + playlistLen;
+        preloadNext(d.next_item);
+
+        // Si es el mismo archivo (ej. loop de 1 sola imagen o 1 solo video), mantenerlo sin parpadeos negros
+        if (activeEl && activeKey === key && !rel) {
+          overlay.style.display = 'none';
+          if (activeType === 'video') {
+            activeEl.muted = muted;
+            activeEl.loop = playlistLen <= 1;
+            if (paused) activeEl.pause();
+            else if (activeEl.paused) activeEl.play().catch(() => {});
+          }
+          if (paused) clearSlideTimer();
+          else if (!slideTimer && playlistLen > 1) scheduleAdvance(item, activeEl, playlistLen, false);
+          return;
+        }
+
+        switching = true;
+        lastReload = c.reload_seq ?? lastReload;
+        const newEl = await buildElement(item, playlistLen <= 1, muted);
+        stage.appendChild(newEl);
+        overlay.style.display = 'none';
+        requestAnimationFrame(() => newEl.classList.add('visible'));
+
+        const oldLayers = Array.from(stage.children).slice(0, -1);
+        setTimeout(() => oldLayers.forEach((x) => {
+          if (x.tagName === 'VIDEO') { try { x.pause(); x.removeAttribute('src'); x.load(); } catch {} }
+          x.remove();
+        }), 650);
+
+        activeEl = newEl;
+        activeKey = key;
+        activeType = item.type;
+        switching = false;
+
+        scheduleAdvance(item, newEl, playlistLen, paused);
+      } catch {
+        switching = false;
+        // Ante un corte momentáneo de API, mantener la imagen actual en pantalla sin pantallazo negro
+      }
+    }
+
+    poll(false);
+    setInterval(() => poll(false), 2000);
   </script>
 </body>
 </html>

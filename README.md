@@ -27,6 +27,7 @@ sudo reboot
 ## Prueba, diagnóstico y rollback por SSH/TTY
 
 - Estado y temperatura/throttling: `sudo /opt/rpi-kiosk/scripts/healthcheck-rollback.sh status`
+- Logs de arranque de pantalla: `journalctl -u rpi-kiosk-display.service -n 40 --no-pager`
 - Rollback de configuración/agenda: `sudo /opt/rpi-kiosk/scripts/healthcheck-rollback.sh rollback`
 - Actualización OTA manual: `sudo /opt/rpi-kiosk/scripts/ota-update.sh update`
 - Desinstalación limpia: `sudo ./install.sh --uninstall`

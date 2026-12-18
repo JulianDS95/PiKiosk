@@ -79,7 +79,7 @@
 
       <form id="urlForm" class="card">
         <h3 style="margin:0;font-size:15px;">Reproducir página web</h3>
-        <input id="webUrlInput" type="url" required placeholder="https://ejemplo.com/tablero" />
+        <input id="webUrlInput" type="text" inputmode="url" required placeholder="https://ejemplo.com/tablero" />
         <input id="webTitleInput" type="text" placeholder="Título opcional" />
         <div class="row-between">
           <button type="button" id="btnProbeUrl" class="btn-secondary">Comprobar si bloquea iframe</button>
@@ -92,21 +92,33 @@
         <button type="submit" class="btn-primary">Reproducir página ahora</button>
         <p id="ctrlMsg" class="muted small status-msg"></p>
       </form>
+
+      <div class="card">
+        <div class="row-between">
+          <strong>Contenidos cargados</strong>
+          <button type="button" id="btnPlayAllCtrl" class="btn-primary small">Reproducir loop</button>
+        </div>
+        <div id="ctrlAssetList" class="list" style="margin-top:0;"></div>
+      </div>
     </section>
 
     <!-- Agenda visual + subida directa de archivos locales -->
     <section id="tab-schedule" class="panel">
-      <h2>Subir archivo y programar agenda</h2>
+      <div class="row-between">
+        <h2>Contenidos y agenda en loop</h2>
+        <button type="button" id="btnPlayAllLoop" class="btn-primary">Reproducir todo en loop</button>
+      </div>
       <div id="dropZone" class="dropzone">
-        <strong>Arrastra o elige un archivo local</strong>
-        <span class="muted small">MP4, WebM, JPG, PNG, WebP, MP3 o pack HTML .zip (se calcula SHA-256)</span>
-        <input id="uploadInput" type="file" accept=".mp4,.webm,.mkv,.mov,.jpg,.jpeg,.png,.webp,.gif,.zip,.mp3" />
+        <strong>Arrastra o elige uno o varios archivos</strong>
+        <span class="muted small">MP4, WebM, JPG, PNG, WebP, MP3 o pack HTML .zip (se guarda offline con SHA-256)</span>
+        <input id="uploadInput" type="file" multiple accept=".mp4,.webm,.mkv,.mov,.jpg,.jpeg,.png,.webp,.gif,.zip,.mp3" />
       </div>
       <p id="uploadMsg" class="muted small status-msg"></p>
 
-      <div id="scheduleList" class="list"></div>
+      <h3 style="margin:14px 0 4px;font-size:14px;">Archivos listos para reproducir</h3>
       <div id="assetList" class="list"></div>
-      <button id="btnSaveSchedule" class="btn-primary" style="width:100%;margin-top:12px;">Guardar agenda atómica</button>
+      <div id="scheduleList" class="list"></div>
+      <button id="btnSaveSchedule" class="btn-primary" style="width:100%;margin-top:12px;">Guardar orden y duraciones</button>
       <p id="schMsg" class="muted small status-msg"></p>
     </section>
 

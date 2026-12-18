@@ -25,8 +25,10 @@ if [[ ${UNINSTALL} -eq 1 ]]; then
   systemctl disable --now rpi-kiosk-display.service rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-ap-watchdog.timer 2>/dev/null || true
   rm -f /etc/systemd/system/rpi-kiosk-*.service /etc/systemd/system/rpi-kiosk-*.timer
   rm -f /etc/sysctl.d/99-rpi-kiosk.conf /etc/systemd/journald.conf.d/rpi-kiosk.conf /etc/sudoers.d/rpi-kiosk /etc/cron.d/rpi-kiosk-reboot
+  rm -f /home/*/.config/autostart/rpi-kiosk.desktop
+  sed -i '/rpi-kiosk\/scripts\/kiosk-launcher\.sh/d' /home/*/.config/labwc/autostart 2>/dev/null || true
   systemctl daemon-reload
-  echo "[*] Servicios removidos."
+  echo "[*] Servicios y autoarranque removidos."
   exit 0
 fi
 
@@ -39,7 +41,7 @@ CHROME_PKG="chromium"
 apt-cache show chromium >/dev/null 2>&1 || CHROME_PKG="chromium-browser"
 
 apt-get install -y --no-install-recommends \
-  python3 python3-venv python3-pip libpam0g git \
+  python3 python3-venv python3-pip python3-pam libpam0g git \
   mpv "${CHROME_PKG}" \
   network-manager hostapd dnsmasq avahi-daemon \
   curl jq iproute2 iputils-ping ca-certificates unzip openssl \
@@ -60,6 +62,10 @@ cp -a "${SRC_DIR}/backend" "${SRC_DIR}/frontend" "${SRC_DIR}/scripts" "${APP_DIR
 chmod +x "${APP_DIR}"/scripts/*.sh "${APP_DIR}"/scripts/*.py
 
 [[ ! -f "${ETC_DIR}/kiosk.json" ]] && cp "${CONFIG_SRC}" "${ETC_DIR}/kiosk.json"
+# Registrar automáticamente el usuario SSH real (${SUDO_USER}) en auth.allowed_users
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  jq --arg u "${SUDO_USER}" '.auth.allowed_users = ((.auth.allowed_users // []) + [$u, "*"] | unique)' "${ETC_DIR}/kiosk.json" > "${ETC_DIR}/kiosk.json.tmp" && mv "${ETC_DIR}/kiosk.json.tmp" "${ETC_DIR}/kiosk.json"
+fi
 
 if [[ ! -d "${APP_DIR}/venv" ]]; then
   python3 -m venv "${APP_DIR}/venv"
@@ -83,8 +89,20 @@ cp "${SRC_DIR}/config/hardening/dnsmasq-setup.conf" /etc/dnsmasq.d/rpi-kiosk-ap.
 sysctl --system >/dev/null 2>&1 || true
 systemctl restart systemd-journald 2>/dev/null || true
 
+# Detectar el usuario real de escritorio/autologin (en Bookworm/Trixie suele ser SUDO_USER, no 'kiosk')
+RUN_USER="${KIOSK_USER}"
+if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && id -u "${SUDO_USER}" >/dev/null 2>&1; then
+  RUN_USER="${SUDO_USER}"
+elif [[ -f /etc/lightdm/lightdm.conf ]]; then
+  LDM_USER="$(grep -E '^autologin-user=' /etc/lightdm/lightdm.conf | tail -n1 | cut -d= -f2 || true)"
+  [[ -n "${LDM_USER}" ]] && id -u "${LDM_USER}" >/dev/null 2>&1 && RUN_USER="${LDM_USER}"
+fi
+RUN_UID="$(id -u "${RUN_USER}")"
+RUN_HOME="$(eval echo "~${RUN_USER}")"
+usermod -aG video,audio,render,input,gpio,netdev "${RUN_USER}" 2>/dev/null || true
+
 # Permisos sudo estrictos para autenticación PAM, Wi-Fi, pantalla/CEC, captura, OTA y reinicio
-cat >/etc/sudoers.d/rpi-kiosk <<'EOF'
+cat >/etc/sudoers.d/rpi-kiosk <<EOF
 kiosk ALL=(root) NOPASSWD: /usr/bin/python3 /opt/rpi-kiosk/scripts/verify-pi-password.py *
 kiosk ALL=(root) NOPASSWD: /opt/rpi-kiosk/scripts/wifi-manager.sh *
 kiosk ALL=(root) NOPASSWD: /opt/rpi-kiosk/scripts/display-control.sh *
@@ -109,19 +127,53 @@ DESIRED_HOST=$(jq -r '.hostname // "rpi-kiosk"' "${ETC_DIR}/kiosk.json")
 hostnamectl set-hostname "${DESIRED_HOST}" 2>/dev/null || true
 systemctl enable --now avahi-daemon 2>/dev/null || true
 
-mkdir -p /etc/systemd/system/getty@tty1.service.d
-cat >/etc/systemd/system/getty@tty1.service.d/autologin.conf <<EOF
+# Auto-login al encender: LightDM en Pi OS Desktop o getty@tty1 en Pi OS Lite
+if systemctl list-unit-files lightdm.service >/dev/null 2>&1; then
+  if command -v raspi-config >/dev/null 2>&1; then
+    raspi-config nonint do_boot_behaviour B4 2>/dev/null || true
+  fi
+  if [[ -f /etc/lightdm/lightdm.conf ]]; then
+    sed -i "s/^#*autologin-user=.*/autologin-user=${RUN_USER}/" /etc/lightdm/lightdm.conf 2>/dev/null || true
+  fi
+else
+  mkdir -p /etc/systemd/system/getty@tty1.service.d
+  cat >/etc/systemd/system/getty@tty1.service.d/autologin.conf <<EOF
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty --autologin ${KIOSK_USER} --noclear %I $TERM
+ExecStart=-/sbin/agetty --autologin ${RUN_USER} --noclear %I \$TERM
 EOF
+fi
+
+# Entradas de autoarranque de escritorio (X11/LXDE y Wayland/labwc) protegidas con flock
+mkdir -p "${RUN_HOME}/.config/autostart" "${RUN_HOME}/.config/labwc"
+cat >"${RUN_HOME}/.config/autostart/rpi-kiosk.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=PiKiosk Display
+Comment=Inicia PiKiosk en pantalla completa al encender
+Exec=/opt/rpi-kiosk/scripts/kiosk-launcher.sh
+X-GNOME-Autostart-enabled=true
+Terminal=false
+EOF
+
+LABWC_AUTO="${RUN_HOME}/.config/labwc/autostart"
+touch "${LABWC_AUTO}"
+if ! grep -q '/opt/rpi-kiosk/scripts/kiosk-launcher.sh' "${LABWC_AUTO}"; then
+  echo '/opt/rpi-kiosk/scripts/kiosk-launcher.sh &' >> "${LABWC_AUTO}"
+fi
+chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.config/autostart" "${RUN_HOME}/.config/labwc"
 
 chown -R "${KIOSK_USER}:${KIOSK_USER}" "${APP_DIR}" "${DATA_DIR}"
 chmod 640 "${ETC_DIR}/kiosk.json"
 chown root:"${KIOSK_USER}" "${ETC_DIR}/kiosk.json"
 
 cp "${SRC_DIR}"/config/systemd/*.service "${SRC_DIR}"/config/systemd/*.timer /etc/systemd/system/
+# Ajustar rpi-kiosk-display.service al usuario real de la sesión gráfica
+sed -i "s/^User=kiosk$/User=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.service
+sed -i "s/^Group=kiosk$/Group=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.service
+sed -i "s|^Environment=XDG_RUNTIME_DIR=.*|Environment=XDG_RUNTIME_DIR=/run/user/${RUN_UID}|" /etc/systemd/system/rpi-kiosk-display.service
+
 systemctl daemon-reload
 systemctl enable --now rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer
 
-echo "[OK] PiKiosk instalado. Portal: http://${DESIRED_HOST}.local:8080 (Acceso con la clave de tu usuario Raspberry Pi OS)."
+echo "[OK] PiKiosk instalado (pantalla en usuario: ${RUN_USER}). Portal: http://${DESIRED_HOST}.local:8080 (Acceso con la clave de tu usuario Raspberry Pi OS)."

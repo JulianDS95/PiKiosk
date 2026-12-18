@@ -26,8 +26,9 @@ class UrlProbeRequest(BaseModel):
     @field_validator("url")
     @classmethod
     def check_http_url(cls, value: str) -> str:
+        value = value.strip()
         if not (value.startswith("https://") or value.startswith("http://")):
-            raise ValueError("La URL debe comenzar con http:// o https://")
+            value = "https://" + value
         return value
 
 
@@ -105,19 +106,23 @@ class ScheduleBundle(BaseModel):
 
 
 class PlayerControlRequest(BaseModel):
-    action: Literal["play", "pause", "prev", "next", "mute", "unmute", "reload", "set_mode", "set_url"]
+    action: Literal["play", "pause", "prev", "next", "mute", "unmute", "reload", "set_mode", "set_url", "play_asset"]
     mode: Literal["schedule", "url", "pairing"] | None = None
+    asset_id: str | None = Field(default=None, max_length=64)
     url: str | None = Field(default=None, max_length=1024)
     title: str | None = Field(default=None, max_length=120)
-    embed_mode: Literal["iframe", "chromium_native"] = "iframe"
+    embed_mode: Literal["auto", "iframe", "chromium_native"] = "auto"
     add_to_schedule: bool = False
     duration_sec: int = Field(default=20, ge=3, le=3600)
 
     @field_validator("url")
     @classmethod
     def check_manual_url(cls, value: str | None) -> str | None:
-        if value is None or value == "":
+        if value is None:
+            return None
+        value = value.strip()
+        if value == "":
             return value
         if not (value.startswith("https://") or value.startswith("http://") or value.startswith("/widgets/")):
-            raise ValueError("La URL debe comenzar con http://, https:// o /widgets/")
+            value = "https://" + value
         return value
