@@ -4,10 +4,11 @@
   <meta charset="utf-8" />
   <title>PiKiosk Display</title>
   <style>
-    *{cursor:none !important;}
-    html,body{margin:0;width:100vw;height:100vh;overflow:hidden;background:#0f172a;color:#f8fafc;cursor:none !important;font-family:system-ui,-apple-system,sans-serif;}
+    *,html,body,#stage,#overlay,#holdCanvas,.layer{cursor:url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=') 0 0,none !important;}
+    html,body{margin:0;width:100vw;height:100vh;overflow:hidden;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;}
     #stage{position:fixed;inset:0;background:#0f172a;}
-    .layer{position:fixed;inset:0;width:100%;height:100%;opacity:0;transition:opacity .55s ease;border:0;object-fit:contain;background:#0f172a;will-change:opacity;transform:translateZ(0);}
+    #holdCanvas{position:fixed;inset:0;width:100vw;height:100vh;z-index:10;display:none;pointer-events:none;background:#0f172a;}
+    .layer{position:fixed;inset:0;width:100%;height:100%;opacity:0;transition:opacity .45s ease;border:0;object-fit:contain;background:#0f172a;will-change:opacity;transform:translateZ(0);}
     .layer.visible{opacity:1;}
     .layer.video-layer{background:transparent;transition:none;opacity:1;}
     .audio-card{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;background:#0f172a;color:#f8fafc;}
@@ -28,19 +29,19 @@
 </head>
 <body>
   <div id="stage"></div>
+  <canvas id="holdCanvas"></canvas>
   <div id="overlay"></div>
   <script>
     const stage = document.getElementById('stage');
+    const holdCanvas = document.getElementById('holdCanvas');
+    const holdCtx = holdCanvas.getContext('2d', { alpha: false });
     const overlay = document.getElementById('overlay');
     let activeKey = '';
     let activeType = '';
     let activeUrl = '';
     let activeEl = null;
-    let standbyVideo = null;
-    let standbyUrl = '';
-    let standbyTimer = null;
     let loopRafId = null;
-    let loopSwapping = false;
+    let loopRestarting = false;
     let advanceTriggered = false;
     let currentMuted = true;
     let currentPaused = false;
@@ -49,6 +50,7 @@
     let slideTimer = null;
     let preloadImg = null;
     let switching = false;
+    let holdVisible = false;
 
     function clearSlideTimer() {
       if (slideTimer) { clearTimeout(slideTimer); slideTimer = null; }
@@ -56,7 +58,6 @@
 
     function stopLoopWatcher() {
       if (loopRafId) { cancelAnimationFrame(loopRafId); loopRafId = null; }
-      if (standbyTimer) { clearTimeout(standbyTimer); standbyTimer = null; }
     }
 
     function disposeVideo(v) {
@@ -71,19 +72,85 @@
       try { v.remove(); } catch {}
     }
 
-    function clearStandby() {
-      if (standbyTimer) { clearTimeout(standbyTimer); standbyTimer = null; }
-      if (standbyVideo && standbyVideo !== activeEl) {
-        disposeVideo(standbyVideo);
+    function captureHoldFrame(v) {
+      if (!v || v.tagName !== 'VIDEO' || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
+      try {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        if (holdCanvas.width !== vw || holdCanvas.height !== vh) {
+          holdCanvas.width = vw;
+          holdCanvas.height = vh;
+        }
+        holdCtx.fillStyle = '#0f172a';
+        holdCtx.fillRect(0, 0, vw, vh);
+        const scale = Math.min(vw / v.videoWidth, vh / v.videoHeight);
+        const dw = Math.round(v.videoWidth * scale);
+        const dh = Math.round(v.videoHeight * scale);
+        const dx = Math.round((vw - dw) / 2);
+        const dy = Math.round((vh - dh) / 2);
+        holdCtx.drawImage(v, dx, dy, dw, dh);
+        holdCanvas.style.display = 'block';
+        holdVisible = true;
+        return true;
+      } catch {
+        return false;
       }
-      standbyVideo = null;
-      standbyUrl = '';
+    }
+
+    function releaseHoldFrame() {
+      if (!holdVisible) return;
+      holdCanvas.style.display = 'none';
+      holdVisible = false;
+    }
+
+    function waitForFreshVideoFrame(v, minMediaTime, timeoutMs, maxMediaTime) {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs || 1500);
+        const targetTime = typeof minMediaTime === 'number' ? minMediaTime : 0.05;
+        const maxTime = typeof maxMediaTime === 'number' ? maxMediaTime : Infinity;
+
+        const watchRvf = () => {
+          if (done) return;
+          if (typeof v.requestVideoFrameCallback === 'function') {
+            try {
+              v.requestVideoFrameCallback((_now, meta) => {
+                if (done) return;
+                const mt = meta && typeof meta.mediaTime === 'number' ? meta.mediaTime : v.currentTime;
+                if (mt >= targetTime && mt <= maxTime) {
+                  finish();
+                } else {
+                  watchRvf();
+                }
+              });
+              return;
+            } catch {}
+          }
+          const checkTime = () => {
+            if (done) return;
+            const ct = v.currentTime;
+            if (v.readyState >= 2 && ct >= targetTime && ct <= maxTime) {
+              requestAnimationFrame(() => finish());
+            } else {
+              requestAnimationFrame(checkTime);
+            }
+          };
+          requestAnimationFrame(checkTime);
+        };
+        watchRvf();
+      });
     }
 
     function showPairing(p) {
       clearSlideTimer();
       stopLoopWatcher();
-      clearStandby();
+      releaseHoldFrame();
       const ip = p.ip || '192.168.42.1';
       const baseUrl = p.local_base_url || ('http://' + ip + ':' + (p.port || 8080));
       const qrUrl = p.qr_url || baseUrl;
@@ -114,153 +181,42 @@
         '</div>';
     }
 
-    function createVideoElement(url, muted) {
-      const v = document.createElement('video');
-      v.className = 'layer video-layer';
-      v.src = url;
-      v.muted = muted;
-      v.playsInline = true;
-      v.preload = 'auto';
-      v.loop = false;
-      v.disableRemotePlayback = true;
-      v.style.zIndex = '0';
-      v.style.opacity = '1';
-      v.load();
-      return v;
-    }
-
-    function ensureStandbyVideo(url) {
-      if (!url) return null;
-      if (standbyVideo && standbyUrl === url && !standbyVideo.error && standbyVideo !== activeEl) {
-        return standbyVideo;
-      }
-      clearStandby();
-      const v = createVideoElement(url, true);
-      v.style.zIndex = '1';
-      v.addEventListener('canplay', () => {
-        if (v !== standbyVideo || v === activeEl || loopSwapping) return;
-        const p = v.play();
-        if (p && p.then) {
-          p.then(() => {
-            waitForVideoFrame(v, 250).then(() => {
-              if (v === standbyVideo && v !== activeEl && !loopSwapping) {
-                try { v.pause(); if (v.currentTime !== 0) v.currentTime = 0; } catch {}
-              }
-            });
-          }).catch(() => {});
-        }
-      }, { once: true });
-      stage.appendChild(v);
-      standbyVideo = v;
-      standbyUrl = url;
-      return v;
-    }
-
-    function waitForVideoFrame(v, timeoutMs) {
-      return new Promise((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(finish, timeoutMs || 600);
-        if (typeof v.requestVideoFrameCallback === 'function') {
-          try {
-            v.requestVideoFrameCallback(() => finish());
-            return;
-          } catch {}
-        }
-        const onTime = () => {
-          if (v.readyState >= 2) {
-            v.removeEventListener('timeupdate', onTime);
-            requestAnimationFrame(() => finish());
-          }
-        };
-        if (v.readyState >= 3 && !v.paused) {
-          requestAnimationFrame(() => requestAnimationFrame(() => finish()));
-          return;
-        }
-        v.addEventListener('timeupdate', onTime);
-        v.addEventListener('playing', () => requestAnimationFrame(() => finish()), { once: true });
-      });
-    }
-
-    function preloadNext(nextItem, isSingleVideo, currentItem) {
-      if (isSingleVideo && currentItem && currentItem.type === 'video') {
-        const dur = activeEl && isFinite(activeEl.duration) ? activeEl.duration : 0;
-        if (dur > 0 && dur <= 18) {
-          ensureStandbyVideo(currentItem.play_url);
-        }
-        return;
-      }
+    function preloadNext(nextItem) {
       if (!nextItem || !nextItem.play_url) return;
       if (nextItem.type === 'image') {
         preloadImg = new Image();
         preloadImg.src = nextItem.play_url;
-      } else if (nextItem.type === 'video') {
-        ensureStandbyVideo(nextItem.play_url);
       }
     }
 
-    function rewindStandby(v) {
-      if (!v || v === activeEl) return;
+    async function restartSingleVideoSeamless(v, url) {
+      if (loopRestarting || currentPaused || activeEl !== v || activeUrl !== url) return;
+      loopRestarting = true;
+      // 1. Congelar el último frame real sobre un canvas (tapa al 100% cualquier reset del decodificador en Pi)
+      if (captureHoldFrame(v)) {
+        await new Promise((r) => requestAnimationFrame(() => r()));
+      }
       try {
         v.muted = true;
-        v.pause();
-        if (v.currentTime !== 0) v.currentTime = 0;
+        v.currentTime = 0;
       } catch {}
-      v.style.zIndex = '1';
-      v.style.opacity = '1';
-    }
-
-    async function performSingleLoopSwap(url) {
-      if (loopSwapping || currentPaused || !activeEl || activeUrl !== url) return;
-      loopSwapping = true;
-      const prev = activeEl;
-      const next = ensureStandbyVideo(url);
-      if (!next) {
-        loopSwapping = false;
-        return;
-      }
-      try {
-        if (next.currentTime > 0.08 || next.ended) {
-          next.currentTime = 0;
-        }
-      } catch {}
-      next.muted = true;
-      next.style.zIndex = '1';
-      next.style.opacity = '1';
-      const pr = next.play();
+      const pr = v.play();
       if (pr && pr.catch) pr.catch(() => {});
 
-      await waitForVideoFrame(next, 450);
+      // 2. Esperar a que Chromium haya decodificado y pintado un frame real del nuevo ciclo (entre 0.05s y 1.5s)
+      const maxFresh = Math.min(1.5, Math.max(0.5, (isFinite(v.duration) && v.duration > 0 ? v.duration : 10) * 0.5));
+      await waitForFreshVideoFrame(v, 0.05, 1600, maxFresh);
 
-      if (activeEl !== prev || activeUrl !== url) {
-        rewindStandby(next);
-        loopSwapping = false;
-        return;
+      if (activeEl === v && activeUrl === url) {
+        v.muted = currentMuted;
+        requestAnimationFrame(() => {
+          releaseHoldFrame();
+        });
       }
-
-      // Intercambio instantáneo de capa con primer frame ya pintado (cero pantallazo negro)
-      next.style.zIndex = '2';
-      next.style.opacity = '1';
-      next.muted = currentMuted;
-      prev.style.zIndex = '1';
-      prev.muted = true;
-
-      activeEl = next;
-      standbyVideo = prev;
-      standbyUrl = url;
-
-      if (standbyTimer) clearTimeout(standbyTimer);
-      standbyTimer = setTimeout(() => {
-        rewindStandby(prev);
-      }, 220);
-
-      loopSwapping = false;
-      attachSingleLoopWatcher(activeEl, url);
+      loopRestarting = false;
+      if (activeEl === v && activeUrl === url && !currentPaused) {
+        attachSingleLoopWatcher(v, url);
+      }
     }
 
     function attachSingleLoopWatcher(v, url) {
@@ -268,19 +224,15 @@
       if (!v) return;
       v.loop = false;
       v.onended = () => {
-        performSingleLoopSwap(url);
+        restartSingleVideoSeamless(v, url);
       };
       const tick = () => {
         if (activeEl !== v || activeUrl !== url) return;
-        if (!currentPaused && isFinite(v.duration) && v.duration > 0.5) {
+        if (!currentPaused && !loopRestarting && isFinite(v.duration) && v.duration > 0.5) {
           const remaining = v.duration - v.currentTime;
-          // Precargar segundo buffer unos segundos antes de terminar en videos largos
-          if (remaining <= 6 && !standbyVideo) {
-            ensureStandbyVideo(url);
-          }
-          // Arrancar el intercambio justo antes del EOF para evitar cualquier frame negro
-          if (remaining <= 0.2 && !loopSwapping && v.currentTime > 0.2) {
-            performSingleLoopSwap(url);
+          // Disparar un instante antes del EOF para evitar frames negros al final del MP4
+          if (remaining <= 0.12 && v.currentTime > 0.25) {
+            restartSingleVideoSeamless(v, url);
             return;
           }
         }
@@ -297,6 +249,7 @@
       v.onended = () => {
         if (!advanceTriggered) {
           advanceTriggered = true;
+          captureHoldFrame(v);
           poll(true);
         }
       };
@@ -304,8 +257,9 @@
         if (activeEl !== v || advanceTriggered) return;
         if (!currentPaused && isFinite(v.duration) && v.duration > 0.5) {
           const remaining = v.duration - v.currentTime;
-          if (remaining <= 0.14 && v.currentTime > 0.2) {
+          if (remaining <= 0.12 && v.currentTime > 0.25) {
             advanceTriggered = true;
+            captureHoldFrame(v);
             poll(true);
             return;
           }
@@ -321,37 +275,29 @@
         const done = (el) => { if (!settled) { settled = true; resolve(el); } };
 
         if (item.type === 'video') {
-          let v;
-          let reused = false;
-          if (standbyVideo && standbyUrl === item.play_url && !standbyVideo.error && standbyVideo !== activeEl) {
-            v = standbyVideo;
-            standbyVideo = null;
-            standbyUrl = '';
-            reused = true;
-            try {
-              if (v.currentTime > 0.08 || v.ended) v.currentTime = 0;
-            } catch {}
-          } else {
-            v = createVideoElement(item.play_url, true);
-            stage.appendChild(v);
-          }
+          const v = document.createElement('video');
+          v.className = 'layer video-layer';
+          v.src = item.play_url;
           v.muted = true;
+          v.playsInline = true;
+          v.preload = 'auto';
+          v.loop = false;
+          v.disableRemotePlayback = true;
           v.style.zIndex = '1';
           v.style.opacity = '1';
+          stage.appendChild(v);
+
           const startAndWait = async () => {
             const pr = v.play();
             if (pr && pr.catch) pr.catch(() => {});
-            await waitForVideoFrame(v, reused ? 400 : 1200);
+            await waitForFreshVideoFrame(v, 0.04, 2200);
             v.muted = muted;
             done(v);
           };
-          if (v.readyState >= 2) {
-            startAndWait();
-          } else {
-            v.addEventListener('canplay', () => startAndWait(), { once: true });
-            v.addEventListener('error', () => done(v), { once: true });
-            setTimeout(() => done(v), 4000);
-          }
+          v.addEventListener('canplay', () => startAndWait(), { once: true });
+          v.addEventListener('error', () => done(v), { once: true });
+          setTimeout(() => done(v), 4500);
+          v.load();
         } else if (item.type === 'image') {
           const img = document.createElement('img');
           img.src = item.play_url;
@@ -396,7 +342,6 @@
           attachSingleLoopWatcher(el, item.play_url);
         } else {
           attachMultiVideoWatcher(el);
-          // Seguridad sin corte artificial en videos largos si no emitiera 'ended'
           const attachFallback = () => {
             if (activeEl !== el) return;
             const fallbackMs = isFinite(el.duration) && el.duration > 0
@@ -447,7 +392,7 @@
         if (item.embed_mode === 'chromium_native' && item.play_url && !item.play_url.startsWith('/widgets/')) {
           clearSlideTimer();
           stopLoopWatcher();
-          clearStandby();
+          releaseHoldFrame();
           overlay.style.display = 'flex';
           overlay.innerHTML = '<div class="msg-card"><div class="eyebrow">PiKiosk</div><h1 style="margin:0;font-size:32px;">Abriendo página web…</h1><div class="url-line" style="color:#5eead4;">' + item.play_url + '</div></div>';
           return;
@@ -456,22 +401,21 @@
         const key = item.id + '|' + item.play_url + '|' + playlistLen;
         const isSingleVideo = item.type === 'video' && playlistLen <= 1;
 
-        // Si es el mismo archivo (ej. loop de 1 sola imagen o 1 solo video), mantenerlo activo sin recrearlo
         if (activeEl && activeKey === key && !rel) {
           overlay.style.display = 'none';
           if (activeType === 'video') {
-            activeEl.muted = muted;
+            activeEl.muted = loopRestarting ? true : muted;
             activeEl.loop = false;
             if (paused) {
               activeEl.pause();
-            } else if (activeEl.paused && !loopSwapping) {
+            } else if (activeEl.paused && !loopRestarting) {
               activeEl.play().catch(() => {});
             }
-            if (isSingleVideo && !paused && !loopRafId) {
+            if (isSingleVideo && !paused && !loopRafId && !loopRestarting) {
               attachSingleLoopWatcher(activeEl, item.play_url);
             }
           }
-          preloadNext(d.next_item, isSingleVideo, item);
+          preloadNext(d.next_item);
           if (paused) clearSlideTimer();
           else if (!slideTimer && playlistLen > 1 && item.type !== 'video') {
             scheduleAdvance(item, activeEl, playlistLen, false);
@@ -482,17 +426,18 @@
         switching = true;
         stopLoopWatcher();
         clearSlideTimer();
-        if (rel) clearStandby();
         lastReload = c.reload_seq ?? lastReload;
 
         const prevEl = activeEl;
+        if (prevEl && prevEl.tagName === 'VIDEO' && !holdVisible) {
+          captureHoldFrame(prevEl);
+        }
         const newEl = await buildElement(item, muted);
         const isVideoSwap = item.type === 'video';
 
         if (!newEl.parentElement) {
           stage.appendChild(newEl);
         }
-
         newEl.style.zIndex = '2';
         if (prevEl && prevEl !== newEl) {
           prevEl.style.zIndex = '1';
@@ -502,8 +447,12 @@
         if (isVideoSwap) {
           newEl.style.opacity = '1';
           newEl.classList.add('visible');
+          requestAnimationFrame(() => releaseHoldFrame());
         } else {
-          requestAnimationFrame(() => newEl.classList.add('visible'));
+          requestAnimationFrame(() => {
+            newEl.classList.add('visible');
+            releaseHoldFrame();
+          });
         }
 
         activeEl = newEl;
@@ -511,23 +460,21 @@
         activeType = item.type;
         activeUrl = item.play_url || '';
 
-        const cleanupDelay = isVideoSwap ? 180 : 650;
-        const keepRef = standbyVideo;
-        const oldLayers = Array.from(stage.children).filter((x) => x !== newEl && x !== keepRef);
+        const cleanupDelay = isVideoSwap ? 150 : 550;
+        const oldLayers = Array.from(stage.children).filter((x) => x !== newEl);
         setTimeout(() => {
           oldLayers.forEach((x) => {
-            if (x === activeEl || x === standbyVideo) return;
+            if (x === activeEl) return;
             if (x.tagName === 'VIDEO') disposeVideo(x);
             else x.remove();
           });
         }, cleanupDelay);
 
         switching = false;
-        preloadNext(d.next_item, isSingleVideo, item);
+        preloadNext(d.next_item);
         scheduleAdvance(item, newEl, playlistLen, paused);
       } catch {
         switching = false;
-        // Ante un corte momentáneo de API, mantener la capa actual en pantalla sin pantallazo negro
       }
     }
 

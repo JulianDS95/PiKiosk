@@ -74,12 +74,16 @@ export XCURSOR_SIZE=1
 disable_desktop_chrome() {
   # Detener demonios de notificaciones de escritorio en X11 y Wayland
   pkill -x dunst notify-osd mako swaync xfce4-notifyd lxqt-notificationd 2>/dev/null || true
+  if command -v gsettings >/dev/null 2>&1; then
+    gsettings set org.gnome.desktop.interface cursor-theme 'pikiosk-hidden' 2>/dev/null || true
+    gsettings set org.gnome.desktop.interface cursor-size 1 2>/dev/null || true
+  fi
   if [[ "${DISPLAY_SERVER}" == "x11" ]]; then
     xset s off -dpms s noblank 2>/dev/null || true
     command -v xdotool >/dev/null 2>&1 && xdotool mousemove 9999 9999 2>/dev/null || true
     if command -v unclutter >/dev/null 2>&1; then
       pkill -x unclutter 2>/dev/null || true
-      unclutter -idle 0 -root >/dev/null 2>&1 &
+      unclutter -idle 0 -root -noevents >/dev/null 2>&1 &
     fi
   elif [[ "${DISPLAY_SERVER}" == "wayland" ]]; then
     pkill -x swayidle 2>/dev/null || true

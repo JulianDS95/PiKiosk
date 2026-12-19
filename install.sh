@@ -144,7 +144,7 @@ ExecStart=-/sbin/agetty --autologin ${RUN_USER} --noclear %I \$TERM
 EOF
 fi
 
-# Crear tema de cursor 100% transparente (oculta el mouse en Wayland/labwc, X11, GTK y Chromium)
+# Crear tema de cursor 100% transparente multi-tamaño (16/24/32/48) para Wayland/labwc, X11, GTK y Chromium
 mkdir -p /usr/share/icons/pikiosk-hidden/cursors
 cat >/usr/share/icons/pikiosk-hidden/index.theme <<'EOF'
 [Icon Theme]
@@ -155,26 +155,60 @@ python3 - <<'PYEOF'
 import os, struct, pathlib
 base = pathlib.Path("/usr/share/icons/pikiosk-hidden/cursors")
 base.mkdir(parents=True, exist_ok=True)
-# Archivo Xcursor válido 1x1 completamente transparente (ARGB=0x00000000)
-img_header = struct.pack("<IIIIIIIII", 36, 0xfffd0002, 16, 1, 1, 1, 0, 0, 0)
-pixel = struct.pack("<I", 0)
-toc_offset = 16 + 12
-file_header = struct.pack("<4sIII", b"Xcur", 16, 0x10000, 1)
-toc_entry = struct.pack("<III", 0xfffd0002, 16, toc_offset)
+sizes = [16, 24, 32, 48]
+# Archivo Xcursor válido multi-tamaño 1x1 completamente transparente (ARGB=0x00000000)
+file_header = struct.pack("<4sIII", b"Xcur", 16, 0x10000, len(sizes))
+toc = b""
+body = b""
+base_offset = 16 + len(sizes) * 12
+for sz in sizes:
+    toc += struct.pack("<III", 0xfffd0002, sz, base_offset + len(body))
+    body += struct.pack("<IIIIIIIII", 36, 0xfffd0002, sz, 1, 1, 1, 0, 0, 0) + struct.pack("<I", 0)
 empty = base / "left_ptr"
-empty.write_bytes(file_header + toc_entry + img_header + pixel)
+empty.write_bytes(file_header + toc + body)
 for name in [
-    "default", "arrow", "pointer", "hand", "hand1", "hand2", "text", "xterm",
-    "wait", "watch", "progress", "crosshair", "move", "grab", "grabbing",
-    "not-allowed", "no-drop", "help", "context-menu", "all-scroll",
+    "default", "arrow", "right_ptr", "top_left_arrow", "pointer", "hand", "hand1", "hand2",
+    "text", "xterm", "ibeam", "vertical-text", "wait", "watch", "progress", "crosshair",
+    "move", "fleur", "grab", "grabbing", "not-allowed", "no-drop", "help", "context-menu",
+    "all-scroll", "circle", "plus", "cell", "copy", "alias", "dnd-copy", "dnd-move", "none",
+    "zoom-in", "zoom-out", "sb_h_double_arrow", "sb_v_double_arrow",
     "ns-resize", "ew-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize",
     "08e8e1c95fe2fc01f976f1e063a24ccd", "3ecb610c1bf2410f44200f48c40d3599",
     "9d800788f1b08800ae810202386a0822", "e29285e634086352946a0e7090d73106",
 ]:
     link = base / name
-    if not link.exists():
-        os.symlink("left_ptr", link)
+    if link.exists() or link.is_symlink():
+        link.unlink()
+    os.symlink("left_ptr", link)
 PYEOF
+chmod -R a+rX /usr/share/icons/pikiosk-hidden
+
+# Fijar pikiosk-hidden como tema de cursor por defecto en todo el sistema (X11, XWayland, GTK y labwc)
+mkdir -p /usr/share/icons/default "${RUN_HOME}/.icons/default" "${RUN_HOME}/.config/gtk-3.0" /etc/xdg/labwc
+cat >/usr/share/icons/default/index.theme <<'EOF'
+[Icon Theme]
+Name=Default
+Comment=Default Cursor Theme
+Inherits=pikiosk-hidden
+EOF
+cp /usr/share/icons/default/index.theme "${RUN_HOME}/.icons/default/index.theme"
+chmod a+r /usr/share/icons/default/index.theme
+
+GTK3_INI="${RUN_HOME}/.config/gtk-3.0/settings.ini"
+if [[ -f "${GTK3_INI}" ]]; then
+  grep -q '^gtk-cursor-theme-name=' "${GTK3_INI}" && sed -i 's/^gtk-cursor-theme-name=.*/gtk-cursor-theme-name=pikiosk-hidden/' "${GTK3_INI}" || echo 'gtk-cursor-theme-name=pikiosk-hidden' >> "${GTK3_INI}"
+  grep -q '^gtk-cursor-theme-size=' "${GTK3_INI}" && sed -i 's/^gtk-cursor-theme-size=.*/gtk-cursor-theme-size=1/' "${GTK3_INI}" || echo 'gtk-cursor-theme-size=1' >> "${GTK3_INI}"
+else
+  cat >"${GTK3_INI}" <<'EOF'
+[Settings]
+gtk-cursor-theme-name=pikiosk-hidden
+gtk-cursor-theme-size=1
+EOF
+fi
+
+touch /etc/environment
+grep -q '^XCURSOR_THEME=' /etc/environment && sed -i 's/^XCURSOR_THEME=.*/XCURSOR_THEME=pikiosk-hidden/' /etc/environment || echo 'XCURSOR_THEME=pikiosk-hidden' >> /etc/environment
+grep -q '^XCURSOR_SIZE=' /etc/environment && sed -i 's/^XCURSOR_SIZE=.*/XCURSOR_SIZE=1/' /etc/environment || echo 'XCURSOR_SIZE=1' >> /etc/environment
 
 # Políticas gestionadas de Chromium: desactivan traducción/idioma, notificaciones, contraseñas y pop-ups
 mkdir -p /etc/chromium/policies/managed /etc/chromium-browser/policies/managed
@@ -213,17 +247,18 @@ X-GNOME-Autostart-enabled=true
 Terminal=false
 EOF
 
-LABWC_ENV="${RUN_HOME}/.config/labwc/environment"
-touch "${LABWC_ENV}"
-grep -q '^XCURSOR_THEME=' "${LABWC_ENV}" && sed -i 's/^XCURSOR_THEME=.*/XCURSOR_THEME=pikiosk-hidden/' "${LABWC_ENV}" || echo 'XCURSOR_THEME=pikiosk-hidden' >> "${LABWC_ENV}"
-grep -q '^XCURSOR_SIZE=' "${LABWC_ENV}" && sed -i 's/^XCURSOR_SIZE=.*/XCURSOR_SIZE=1/' "${LABWC_ENV}" || echo 'XCURSOR_SIZE=1' >> "${LABWC_ENV}"
+for ENV_F in /etc/xdg/labwc/environment "${RUN_HOME}/.config/labwc/environment"; do
+  touch "${ENV_F}"
+  grep -q '^XCURSOR_THEME=' "${ENV_F}" && sed -i 's/^XCURSOR_THEME=.*/XCURSOR_THEME=pikiosk-hidden/' "${ENV_F}" || echo 'XCURSOR_THEME=pikiosk-hidden' >> "${ENV_F}"
+  grep -q '^XCURSOR_SIZE=' "${ENV_F}" && sed -i 's/^XCURSOR_SIZE=.*/XCURSOR_SIZE=1/' "${ENV_F}" || echo 'XCURSOR_SIZE=1' >> "${ENV_F}"
+done
 
 LABWC_AUTO="${RUN_HOME}/.config/labwc/autostart"
 touch "${LABWC_AUTO}"
 if ! grep -q '/opt/rpi-kiosk/scripts/kiosk-launcher.sh' "${LABWC_AUTO}"; then
   echo '/opt/rpi-kiosk/scripts/kiosk-launcher.sh &' >> "${LABWC_AUTO}"
 fi
-chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.config/autostart" "${RUN_HOME}/.config/labwc"
+chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.icons" "${RUN_HOME}/.config/gtk-3.0" "${RUN_HOME}/.config/autostart" "${RUN_HOME}/.config/labwc"
 
 chown -R "${KIOSK_USER}:${KIOSK_USER}" "${APP_DIR}" "${DATA_DIR}"
 chmod 640 "${ETC_DIR}/kiosk.json"
