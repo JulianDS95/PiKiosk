@@ -6,38 +6,124 @@ Solución completa, idempotente y lista para producción en **Raspberry Pi 2, 3 
 
 ## Características principales
 
-- **Acceso local directo:** abre `http://<ip>:8080` desde tu celular en la red local sin bloqueos de usuario/contraseña.
-- **Pantalla limpia sin cursor ni pop-ups:** tema de cursor transparente (X11 y Wayland/`labwc`), políticas gestionadas de Chromium que desactivan traducción/idioma, notificaciones, contraseñas y mensajes de restauración.
-- **QR híbrido accesible desde cualquier red:** túnel saliente cifrado (Cloudflare Quick/Named, Tailscale o relay WebSocket propio) sin abrir puertos entrantes + AP Wi-Fi temporal `RPi-Kiosk-Setup` si no hay Internet.
-- **Wi-Fi inline con ver/ocultar contraseña y rollback automático:** al tocar una red se despliega la contraseña en esa misma tarjeta con botón *Ver / Ocultar*.
-- **Control de reproducción y páginas web:** Anterior, Pausar/Reanudar, Siguiente, Audio/Silencio, Recargar, modo URL directa y **detección automática de `X-Frame-Options` / CSP** para abrir en Chromium nativo cuando el sitio bloquea `iframe`.
-- **Subida directa de archivos locales (drag & drop):** MP4, WebM, JPG, PNG, WebP, MP3 y paquetes HTML `.zip` verificados con SHA-256 sin CDN externo.
-- **Programación visual completa y widgets offline:** reloj/fecha, placa de aviso urgente editable y tabla de menú/tarifas.
-- **Pantalla, salud embebida y flota:** rotación (`0°/90°/180°/270°`), HDMI-CEC con horario de encendido/apagado, captura HDMI en vivo, temperatura/throttling/RAM/disco, reinicio semanal programado, exportación/importación de flota y actualización OTA con rollback automático.
+- **Auto-arranque real al encender:** levanta API, pantalla kiosco y actualizador automático sin ciclos de systemd.
+- **Pantalla QR + IP al inicio:** mientras no haya contenido cargado, muestra la IP local y un código QR offline para entrar desde el celular y configurar todo.
+- **Acceso local directo:** abre `http://<ip>:8080` en tu red local sin trabas de usuario/contraseña.
+- **Pantalla limpia sin cursor ni pop-ups:** tema de cursor transparente multi-tamaño (`16/24/32/48`) para X11, Wayland/`labwc`, GTK3 y Chromium (más cursor PNG 1×1 transparente por CSS) y políticas que bloquean traducción, notificaciones y mensajes del navegador.
+- **Loop sin pantallazos negros:** usa **`mpv` nativo automático** cuando la lista activa tiene solo videos locales (menor RAM, cursor oculto y 0 frames negros) y **puente de congelado en `<canvas>`** en Chromium cuando hay mezcla con imágenes o widgets.
+- **Optimización automática de videos (`ffmpeg`):** al subir un video se convierte en segundo plano a H.264 `yuv420p` + `faststart` ajustado al hardware (720p en ≤1 GB RAM, 1080p en modelos mayores).
+- **Links web continuos (sin duración):** al cargar una URL o reproducir un link guardado queda fijo de forma continua hasta cambiarlo, detectando `X-Frame-Options`/CSP para usar Chromium nativo si hace falta y recargándose solo cuando vuelve Internet.
+- **Actualización automática remota (Auto-OTA):** revisa GitHub cada **2 minutos**, sincroniza archivos y dependencias, limpia la caché, reinicia servicios, avisa en el portal si cambió `install.sh` y hace **rollback automático** si falla el healthcheck.
+- **Wi-Fi inline y herramientas de sistema:** escaneo/conexión Wi-Fi con *Ver / Ocultar* y rollback, widgets offline (reloj, aviso, menú), rotación (`0°/90°/180°/270°`), HDMI-CEC, captura HDMI, métricas cacheadas en segundo plano y clonado de flota.
 
-## Instalación rápida desde GitHub (idempotente)
+---
+
+## 1. Primera instalación (desde la terminal de la Raspberry Pi)
+
+Conéctate por SSH (o abre la terminal directamente en la Raspberry Pi) y ejecuta:
 
 ```bash
-git clone https://github.com/JulianDS95/PiKiosk.git
-cd PiKiosk
-chmod +x install.sh scripts/*.sh scripts/*.py
-sudo ./install.sh --config config/kiosk.example.json
+rm -rf ~/PiKiosk
+git clone https://github.com/JulianDS95/PiKiosk.git ~/PiKiosk
+cd ~/PiKiosk
+sudo bash install.sh
 sudo reboot
 ```
 
-## Prueba, diagnóstico y rollback por SSH/TTY
+> **Importante:** `install.sh` está en la **raíz** de `~/PiKiosk`, no dentro de `scripts/`. El reinicio final (`sudo reboot`) permite que Wayland/`labwc` cargue el cursor invisible y confirma que todo arranca solo al encender.
 
-- Estado y temperatura/throttling: `sudo /opt/rpi-kiosk/scripts/healthcheck-rollback.sh status`
-- Logs de arranque de pantalla: `journalctl -u rpi-kiosk-display.service -n 40 --no-pager`
-- Rollback de configuración/agenda: `sudo /opt/rpi-kiosk/scripts/healthcheck-rollback.sh rollback`
-- Actualización OTA manual: `sudo /opt/rpi-kiosk/scripts/ota-update.sh update`
-- Desinstalación limpia: `sudo ./install.sh --uninstall`
+### Verificar que todo quedó activo (después de reiniciar)
+
+```bash
+systemctl status rpi-kiosk-api.service rpi-kiosk-display.service rpi-kiosk-ota.timer --no-pager
+```
+
+Deben quedar `active (running)` (`api` y `display`) y `active (waiting)` (`ota.timer`).
+
+### Cargar tu primer contenido
+
+1. En la pantalla HDMI aparecerán el **código QR** y la **IP** del equipo.
+2. Escanea el QR o abre `http://<ip-de-la-pi>:8080` desde tu celular o navegador.
+3. En **Agenda**, sube imágenes o videos (se optimizan solos con `ffmpeg` y comienzan en loop automáticamente).
+4. En **Control**, pega una URL para reproducir una página web en modo continuo (sin límite de duración).
+
+---
+
+## 2. Cómo actualizar cuando haya cambios nuevos
+
+Una vez que la nueva versión esté en [github.com/JulianDS95/PiKiosk](https://github.com/JulianDS95/PiKiosk):
+
+### Opción A — Automática (sin hacer nada)
+
+`rpi-kiosk-ota.timer` revisa GitHub cada **2 minutos**, baja el nuevo commit, sincroniza archivos y dependencias, limpia la caché, reinicia los servicios y hace **rollback automático** si la API no responde.
+
+### Opción B — Actualizar al instante desde el portal web
+
+Abre `http://<ip-de-la-pi>:8080` → pestaña **Sistema** → botón **Actualizar ahora**.
+
+### Opción C — Actualizar al instante desde la terminal de la Raspberry Pi
+
+```bash
+sudo /opt/rpi-kiosk/scripts/ota-update.sh update
+```
+
+### Si cambió `install.sh` o servicios de sistema
+
+Si en la pestaña **Sistema** aparece el **aviso amarillo** (por nuevos paquetes de `apt`, tema de cursor o unidades `systemd`), ejecuta en la terminal de la Raspberry Pi:
+
+```bash
+rm -rf ~/PiKiosk
+git clone https://github.com/JulianDS95/PiKiosk.git ~/PiKiosk
+cd ~/PiKiosk
+sudo bash install.sh
+sudo reboot
+```
+
+---
+
+## 3. Reinstalación limpia y desinstalación (en la Raspberry Pi)
+
+Para **desinstalar todo** y volver a instalar desde cero:
+
+```bash
+cd ~/PiKiosk && sudo bash install.sh --uninstall
+rm -rf ~/PiKiosk && git clone https://github.com/JulianDS95/PiKiosk.git ~/PiKiosk
+cd ~/PiKiosk && sudo bash install.sh && sudo reboot
+```
+
+---
+
+## 4. Subir una nueva versión al repositorio de GitHub (opcional)
+
+Solo cuando generes un `.zip` nuevo y quieras publicarlo en [github.com/JulianDS95/PiKiosk](https://github.com/JulianDS95/PiKiosk) para que la Raspberry Pi lo descargue:
+
+- Descomprímelo y súbelo en GitHub → **Add file → Upload files** → **Commit changes** (los archivos `install.sh`, `backend/`, `frontend/`, `scripts/` y `config/` deben quedar en la **raíz** del repositorio, sin una carpeta extra envolviéndolos).
+- Una vez subido, la Raspberry Pi lo instala sola en ~2 minutos (o al instante con `sudo /opt/rpi-kiosk/scripts/ota-update.sh update`).
+
+---
+
+## 5. Diagnóstico y mantenimiento por SSH
+
+- Estado de los 3 servicios principales:
+  `systemctl status rpi-kiosk-api.service rpi-kiosk-display.service rpi-kiosk-ota.timer --no-pager`
+- Registro de actualizaciones automáticas OTA:
+  `journalctl -u rpi-kiosk-ota.service -n 20 --no-pager`
+- Registro de arranque de pantalla (Chromium / `mpv`):
+  `journalctl -u rpi-kiosk-display.service -n 40 --no-pager`
+- Estado del sistema (temperatura / throttling):
+  `sudo /opt/rpi-kiosk/scripts/healthcheck-rollback.sh status`
+- Rollback manual de configuración/agenda:
+  `sudo /opt/rpi-kiosk/scripts/healthcheck-rollback.sh rollback`
+- Si `install.sh` no aparece en `~/PiKiosk/install.sh`, verifica la estructura del repo:
+  `find ~/PiKiosk -maxdepth 3 -name "install.sh"`
+
+---
 
 ## Limitaciones reales documentadas
 
 - **DRM / Widevine:** streams protegidos (Netflix, Prime, Disney+) requieren CDM propietario y soporte HDCP. Usar video libre (MP4 H.264/HEVC, WebM, HLS sin DRM).
-- **Cabeceras `X-Frame-Options` / CSP:** se detectan automáticamente con `POST /api/url/probe` para lanzar en Chromium kiosco nativo en vez de `iframe`.
+- **Cabeceras `X-Frame-Options` / CSP:** se detectan automáticamente con `POST /api/url/probe` para abrir en Chromium kiosco nativo en vez de `iframe`.
 - **Túneles gratuitos:** Cloudflare Quick Tunnel entrega URLs aleatorias `trycloudflare.com` sin SLA fijo. Para producción usar Cloudflare Named Tunnel, Tailscale o `backend/relay_client.py`.
-- **Memoria en Pi 2 / Pi 3 A+ / Zero 2 W:** con 512 MB–1 GB RAM, usar modo `native_mpv` con H.264 <= 4 Mbps.
-- **Reloj sin batería RTC:** `scheduler.py` aplica *drift guard* hasta sincronizar NTP.
-- **Desgaste microSD:** `journald` acotado en RAM y cachés de navegador en `tmpfs`.
+- **Memoria en Pi 2 / Pi 3 A+ / Zero 2 W / Pi 4 1 GB:** con 512 MB–1 GB RAM, el sistema optimiza los videos a 720p H.264 y activa `mpv` automáticamente cuando la lista contiene solo videos locales.
+- **Reloj sin batería RTC:** `scheduler.py` aplica *drift guard* hasta sincronizar NTP (con resultado cacheado en memoria).
+- **Desgaste microSD:** `journald` acotado en RAM, cachés de navegador en `tmpfs` y métricas del sistema cacheadas en segundo plano.
