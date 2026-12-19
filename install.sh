@@ -236,6 +236,7 @@ sed -i "s/^User=kiosk$/User=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.
 sed -i "s/^Group=kiosk$/Group=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.service
 sed -i "s|^Environment=XDG_RUNTIME_DIR=.*|Environment=XDG_RUNTIME_DIR=/run/user/${RUN_UID}|" /etc/systemd/system/rpi-kiosk-display.service
 
+rm -f /etc/systemd/system/graphical.target.wants/rpi-kiosk-display.service 2>/dev/null || true
 rm -rf /dev/shm/rpi-kiosk-webcache* 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
