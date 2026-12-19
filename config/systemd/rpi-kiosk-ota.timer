@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for new PiKiosk commits every 2 minutes
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

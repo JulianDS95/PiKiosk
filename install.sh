@@ -22,7 +22,7 @@ done
 [[ ${EUID} -ne 0 ]] && { echo "Ejecuta como root: sudo ./install.sh" >&2; exit 1; }
 
 if [[ ${UNINSTALL} -eq 1 ]]; then
-  systemctl disable --now rpi-kiosk-display.service rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-ap-watchdog.timer 2>/dev/null || true
+  systemctl disable --now rpi-kiosk-display.service rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer 2>/dev/null || true
   rm -f /etc/systemd/system/rpi-kiosk-*.service /etc/systemd/system/rpi-kiosk-*.timer
   rm -f /etc/sysctl.d/99-rpi-kiosk.conf /etc/systemd/journald.conf.d/rpi-kiosk.conf /etc/sudoers.d/rpi-kiosk /etc/cron.d/rpi-kiosk-reboot
   rm -f /home/*/.config/autostart/rpi-kiosk.desktop
@@ -238,7 +238,7 @@ sed -i "s|^Environment=XDG_RUNTIME_DIR=.*|Environment=XDG_RUNTIME_DIR=/run/user/
 
 rm -rf /dev/shm/rpi-kiosk-webcache* 2>/dev/null || true
 systemctl daemon-reload
-systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer
-systemctl restart rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer
+systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
+systemctl restart rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
 
-echo "[OK] PiKiosk instalado (pantalla en usuario: ${RUN_USER}). Portal: http://${DESIRED_HOST}.local:8080 (Acceso con la clave de tu usuario Raspberry Pi OS)."
+echo "[OK] PiKiosk instalado (pantalla en usuario: ${RUN_USER}, auto-update GitHub cada 2 min). Portal: http://${DESIRED_HOST}.local:8080"

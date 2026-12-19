@@ -29,13 +29,17 @@ document.addEventListener('click', (e) => {
 
 async function refreshAll() {
   try {
-    const [stRes, hRes] = await Promise.all([fetch('/api/status'), fetch('/api/system/health')]);
+    const stRes = await fetch('/api/status');
     const st = await stRes.json();
-    const h = await hRes.json();
     $('#connLabel').textContent = st.wifi?.online ? 'En línea' : 'Offline / AP';
+    const otaLine = st.ota?.commit && st.ota.commit !== '—'
+      ? ' · Auto-OTA: ' + st.ota.commit + ' (' + (st.ota.message || 'OK') + ')'
+      : ' · Auto-OTA: activo cada 2 min';
+    const hRes = await fetch('/api/system/health');
+    const h = await hRes.json();
     $('#healthBox').textContent =
       'CPU: ' + (h.cpu_temp_c ?? '—') + ' °C · RAM libre: ' + h.ram_available_mb + '/' + h.ram_total_mb +
-      ' MB · SD libre: ' + h.disk_free_mb + ' MB · Throttle: ' + h.throttled;
+      ' MB · SD libre: ' + h.disk_free_mb + ' MB · Throttle: ' + h.throttled + otaLine;
   } catch {
     $('#connLabel').textContent = 'Sin API';
   }

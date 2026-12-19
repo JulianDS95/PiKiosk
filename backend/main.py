@@ -10,6 +10,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 import httpx
@@ -52,6 +53,7 @@ SCHEDULE_PATH = DATA_DIR / "state" / "schedule.json"
 PLAYER_STATE_PATH = DATA_DIR / "state" / "player_state.json"
 DISPLAY_STATE_PATH = DATA_DIR / "state" / "display_settings.json"
 WIDGETS_PATH = DATA_DIR / "state" / "widgets.json"
+OTA_STATUS_PATH = DATA_DIR / "state" / "ota_status.json"
 SCREENSHOT_PATH = DATA_DIR / "tmp" / "latest_screen.png"
 
 cfg = read_json_safe(CONFIG_PATH, {"http_port": 8080, "timezone": "America/Argentina/Buenos_Aires"})
@@ -152,10 +154,49 @@ def _detect_local_ip(wifi_ip: str = "") -> str:
     return "192.168.42.1"
 
 
+_WIFI_CACHE = {"online": False, "ip": "", "updated_at": 0.0}
+
+
+def _quick_online_check() -> bool:
+    for host, port in (("1.1.1.1", 53), ("8.8.8.8", 53)):
+        try:
+            with socket.create_connection((host, port), timeout=1.5):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _refresh_wifi_cache_once() -> None:
+    ip = _detect_local_ip("")
+    online = _quick_online_check()
+    _WIFI_CACHE["ip"] = ip
+    _WIFI_CACHE["online"] = online
+    _WIFI_CACHE["updated_at"] = time.time()
+
+
+def _wifi_cache_worker() -> None:
+    while True:
+        try:
+            _refresh_wifi_cache_once()
+        except Exception:
+            pass
+        time.sleep(15)
+
+
+threading.Thread(target=_wifi_cache_worker, daemon=True).start()
+
+
+def _get_wifi_status_fast() -> dict:
+    if not _WIFI_CACHE["ip"]:
+        _WIFI_CACHE["ip"] = _detect_local_ip("")
+    return {"online": bool(_WIFI_CACHE["online"]), "ip": _WIFI_CACHE["ip"]}
+
+
 def _build_pairing_info(wifi: dict | None = None) -> dict:
     _renew_token_if_needed()
     if wifi is None:
-        wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+        wifi = _get_wifi_status_fast()
     tunnel = read_json_safe(TUNNEL_STATE, {"status": "stopped", "public_url": ""})
     local_ip = _detect_local_ip(str(wifi.get("ip") or ""))
     port = int(cfg.get("http_port", 8080))
@@ -296,8 +337,9 @@ def pairing_qr_svg():
 def status():
     hw = read_json_safe(HW_PROFILE_PATH, {})
     tunnel = read_json_safe(TUNNEL_STATE, {"status": "stopped", "public_url": ""})
-    wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+    wifi = _get_wifi_status_fast()
     pairing = _build_pairing_info(wifi)
+    ota = read_json_safe(OTA_STATUS_PATH, {"commit": "—", "message": "Pendiente"})
     bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
     evaluated = evaluate_active_playlist(
         bundle,
@@ -313,6 +355,7 @@ def status():
         "hardware": hw,
         "wifi": {**wifi, "ip": pairing["ip"], "online": pairing["online"]},
         "tunnel": tunnel,
+        "ota": ota,
         "display": DISPLAY_SETTINGS,
         "pairing": pairing,
         "cache": {
@@ -404,7 +447,7 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         if body.asset_id not in base_rule.get("asset_ids", []):
             base_rule.setdefault("asset_ids", []).append(body.asset_id)
             write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
-        wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+        wifi = _get_wifi_status_fast()
         evaluated = evaluate_active_playlist(
             bundle,
             cache.manifest.get("entries", {}),
@@ -510,7 +553,7 @@ def player_current(advance: bool = False):
             "local_path": "",
         }
 
-    wifi = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "status"])
+    wifi = _get_wifi_status_fast()
     bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
     evaluated = evaluate_active_playlist(
         bundle,

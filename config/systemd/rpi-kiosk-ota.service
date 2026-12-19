@@ -1,0 +1,10 @@
+[Unit]
+Description=PiKiosk Automatic GitHub OTA Updater
+After=network-online.target rpi-kiosk-api.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/rpi-kiosk/scripts/ota-update.sh update
+StandardOutput=journal
+StandardError=journal

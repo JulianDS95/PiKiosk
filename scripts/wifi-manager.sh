@@ -10,11 +10,11 @@ IFACE="wlan0"
 AP_CON_NAME="rpi-kiosk-rescue-ap"
 
 has_nm() { command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager; }
-check_connectivity() { curl -fsS --max-time 4 "https://connectivitycheck.gstatic.com/generate_204" >/dev/null 2>&1 || ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; }
+check_connectivity() { curl -fsS --max-time 2 "https://connectivitycheck.gstatic.com/generate_204" >/dev/null 2>&1 || ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1; }
 
 scan_networks() {
   if has_nm; then
-    nmcli -t -f SSID,SIGNAL,SECURITY,CHAN dev wifi list ifname "${IFACE}" --rescan auto 2>/dev/null | \
+    timeout 8 nmcli -t -f SSID,SIGNAL,SECURITY,CHAN dev wifi list ifname "${IFACE}" --rescan auto 2>/dev/null | \
       awk -F: 'NF>=3 && $1!="" {printf "%s\t%s\t%s\t%s\n",$1,$2,$3,$4}' | \
       jq -R -s 'split("\n") | map(select(length>0) | split("\t") | {ssid:.[0], signal:(.[1]|tonumber), security:(if .[2]=="" then "OPEN" else .[2] end), channel:.[3]}) | unique_by(.ssid) | sort_by(-.signal)'
   else
