@@ -32,14 +32,22 @@ async function refreshAll() {
     const stRes = await fetch('/api/status');
     const st = await stRes.json();
     $('#connLabel').textContent = st.wifi?.online ? 'En línea' : 'Offline / AP';
-    const otaLine = st.ota?.commit && st.ota.commit !== '—'
-      ? ' · Auto-OTA: ' + st.ota.commit + ' (' + (st.ota.message || 'OK') + ')'
-      : ' · Auto-OTA: activo cada 2 min';
+    const ota = st.ota || {};
+    const otaBox = $('#otaBox');
+    if (otaBox) {
+      if (ota.commit && ota.commit !== '—') {
+        otaBox.textContent = 'Commit: ' + ota.commit + ' · ' + (ota.message || 'OK') + (ota.last_check ? ' · Última revisión: ' + ota.last_check : '');
+      } else {
+        otaBox.textContent = 'Auto-OTA activo (revisa GitHub cada 2 min).';
+      }
+    }
+    const warn = $('#otaInstallWarn');
+    if (warn) warn.style.display = ota.install_changed ? 'grid' : 'none';
     const hRes = await fetch('/api/system/health');
     const h = await hRes.json();
     $('#healthBox').textContent =
       'CPU: ' + (h.cpu_temp_c ?? '—') + ' °C · RAM libre: ' + h.ram_available_mb + '/' + h.ram_total_mb +
-      ' MB · SD libre: ' + h.disk_free_mb + ' MB · Throttle: ' + h.throttled + otaLine;
+      ' MB · SD libre: ' + h.disk_free_mb + ' MB · Throttle: ' + h.throttled;
   } catch {
     $('#connLabel').textContent = 'Sin API';
   }
@@ -157,7 +165,11 @@ async function loadNowPlaying() {
       badgeEl.textContent = 'Esperando contenido';
     } else if (d.item) {
       titleEl.textContent = d.item.title || d.item.play_url;
-      badgeEl.textContent = (c.paused ? 'Pausado' : 'En loop') + (d.playlist_length > 1 ? ' · ' + (d.index + 1) + '/' + d.playlist_length : '');
+      if (d.item.type === 'web') {
+        badgeEl.textContent = 'Link continuo';
+      } else {
+        badgeEl.textContent = (c.paused ? 'Pausado' : 'En loop') + (d.playlist_length > 1 ? ' · ' + (d.index + 1) + '/' + d.playlist_length : '');
+      }
     } else {
       titleEl.textContent = 'Sin contenido activo';
       badgeEl.textContent = '—';
@@ -188,11 +200,16 @@ function renderAssets() {
   const listHtml = assets.map((a, idx) =>
     '<div class="asset-card">' +
       '<div class="asset-head">' +
-        '<div class="asset-meta"><span class="type-tag">' + esc(typeLabel(a.type)) + '</span><div class="asset-title">' + esc(a.title) + '</div></div>' +
+        '<div class="asset-meta"><span class="type-tag">' + esc(typeLabel(a.type)) + '</span>' +
+          (a.type === 'video' && a.optimized === 'done' ? '<span class="opt-tag">H.264 optimizado</span>' : '') +
+          (a.type === 'video' && a.optimized === 'pending' ? '<span class="opt-tag">Optimizando…</span>' : '') +
+          '<div class="asset-title">' + esc(a.title) + '</div></div>' +
         '<button type="button" class="btn-primary small" data-play-asset="' + esc(a.id) + '">Reproducir</button>' +
       '</div>' +
       '<div class="asset-actions">' +
-        '<label class="inline-check small">Duración (s) <input type="number" min="3" max="3600" class="dur-input" data-dur-idx="' + idx + '" value="' + (a.duration_sec || 12) + '" /></label>' +
+        (a.type === 'web'
+          ? '<span class="muted small">Sin duración · reproduce el link continuo</span>'
+          : '<label class="inline-check small">Duración (s) <input type="number" min="3" max="3600" class="dur-input" data-dur-idx="' + idx + '" value="' + (a.duration_sec || 12) + '" /></label>') +
         '<button type="button" class="btn-secondary small" data-move-up="' + idx + '"' + (idx === 0 ? ' disabled' : '') + '>Subir</button>' +
         '<button type="button" class="btn-secondary small" data-move-dn="' + idx + '"' + (idx === assets.length - 1 ? ' disabled' : '') + '>Bajar</button>' +
         '<button type="button" class="btn-danger small" data-del-asset="' + esc(a.id) + '">Eliminar</button>' +
@@ -354,8 +371,17 @@ $('#displayForm').addEventListener('submit', async (e) => {
 $('#btnCecOn').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'on' }) }));
 $('#btnCecOff').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'off' }) }));
 $('#btnOta').addEventListener('click', async () => {
-  const r = await apiFetch('/api/fleet/ota', { method: 'POST' });
-  $('#sysMsg').textContent = JSON.stringify(await r.json());
+  $('#sysMsg').textContent = 'Buscando cambios nuevos en GitHub…';
+  try {
+    const r = await apiFetch('/api/fleet/ota', { method: 'POST' });
+    const out = await r.json();
+    $('#sysMsg').textContent = out.message || (out.ok ? 'Actualización iniciada en segundo plano.' : 'No se pudo iniciar OTA.');
+    setTimeout(refreshAll, 5000);
+    setTimeout(refreshAll, 14000);
+  } catch {
+    $('#sysMsg').textContent = 'Reiniciando API por actualización… espera unos segundos.';
+    setTimeout(refreshAll, 8000);
+  }
 });
 $('#btnRebootPi').addEventListener('click', () => {
   if (confirm('¿Reiniciar la Raspberry Pi ahora?')) apiFetch('/api/system/reboot', { method: 'POST' });

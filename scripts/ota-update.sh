@@ -19,11 +19,11 @@ REPO_DIR=""
 NOW_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 write_status() {
-  local ok="$1" updated="$2" commit="$3" msg="$4"
+  local ok="$1" updated="$2" commit="$3" msg="$4" install_changed="${5:-false}"
   mkdir -p "$(dirname "${STATUS_FILE}")"
-  jq -n --argjson ok "${ok}" --argjson updated "${updated}" --arg commit "${commit}" \
-    --arg last_check "${NOW_UTC}" --arg message "${msg}" --arg repo "${REPO_DIR}" \
-    '{ok:$ok,updated:$updated,commit:$commit,last_check:$last_check,message:$message,repo_dir:$repo}' > "${STATUS_FILE}.tmp"
+  jq -n --argjson ok "${ok}" --argjson updated "${updated}" --argjson install_changed "${install_changed}" \
+    --arg commit "${commit}" --arg last_check "${NOW_UTC}" --arg message "${msg}" --arg repo "${REPO_DIR}" \
+    '{ok:$ok,updated:$updated,install_changed:$install_changed,commit:$commit,last_check:$last_check,message:$message,repo_dir:$repo}' > "${STATUS_FILE}.tmp"
   mv "${STATUS_FILE}.tmp" "${STATUS_FILE}"
   chown kiosk:kiosk "${STATUS_FILE}" 2>/dev/null || true
 }
@@ -82,6 +82,11 @@ sync_files() {
   fi
 }
 
+INSTALL_CHANGED="false"
+if git -C "${REPO_DIR}" diff --name-only "${PREV_COMMIT}" "${TARGET_COMMIT}" 2>/dev/null | grep -qE '^(install\.sh|config/systemd/)'; then
+  INSTALL_CHANGED="true"
+fi
+
 git -C "${REPO_DIR}" reset --hard "origin/${BRANCH}" >/dev/null
 sync_files
 
@@ -116,12 +121,12 @@ for _ in $(seq 1 12); do
 done
 
 if [[ "${HEALTH_OK}" -eq 1 ]]; then
-  write_status true true "${TARGET_COMMIT:0:7}" "Actualizado automáticamente desde GitHub"
-  echo '{"ok":true,"updated":true,"commit":"'"${TARGET_COMMIT:0:7}"'"}'
+  write_status true true "${TARGET_COMMIT:0:7}" "Actualizado automáticamente desde GitHub" "${INSTALL_CHANGED}"
+  echo '{"ok":true,"updated":true,"commit":"'"${TARGET_COMMIT:0:7}"'","install_changed":'"${INSTALL_CHANGED}"'}'
 else
   git -C "${REPO_DIR}" reset --hard "${PREV_COMMIT}" >/dev/null
   sync_files
   systemctl restart rpi-kiosk-api.service rpi-kiosk-display.service
-  write_status false false "${PREV_COMMIT:0:7}" "Rollback aplicado tras fallo de healthcheck"
+  write_status false false "${PREV_COMMIT:0:7}" "Rollback aplicado tras fallo de healthcheck" false
   echo '{"ok":false,"rollback":true,"restored":"'"${PREV_COMMIT:0:7}"'"}'
 fi

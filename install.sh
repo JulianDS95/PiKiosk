@@ -42,7 +42,7 @@ apt-cache show chromium >/dev/null 2>&1 || CHROME_PKG="chromium-browser"
 
 apt-get install -y --no-install-recommends \
   python3 python3-venv python3-pip python3-pam libpam0g git \
-  mpv "${CHROME_PKG}" \
+  mpv ffmpeg "${CHROME_PKG}" \
   network-manager hostapd dnsmasq avahi-daemon \
   curl jq iproute2 iputils-ping ca-certificates unzip openssl \
   unclutter x11-xserver-utils xdotool wlr-randr \

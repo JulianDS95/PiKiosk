@@ -40,6 +40,7 @@
     let activeType = '';
     let activeUrl = '';
     let activeEl = null;
+    let activePlaylistLen = 1;
     let loopRafId = null;
     let loopRestarting = false;
     let advanceTriggered = false;
@@ -51,6 +52,10 @@
     let preloadImg = null;
     let switching = false;
     let holdVisible = false;
+    let lastOnline = null;
+    let pollTimer = null;
+    let lastVideoTime = -1;
+    let stuckCount = 0;
 
     function clearSlideTimer() {
       if (slideTimer) { clearTimeout(slideTimer); slideTimer = null; }
@@ -361,6 +366,9 @@
           el._audio.onended = () => poll(true);
           slideTimer = setTimeout(() => poll(true), 300000);
         }
+      } else if (item.type === 'web') {
+        // Los links web no tienen duración: se mantienen reproduciendo hasta cambiar de contenido
+        return;
       } else if (playlistLen > 1) {
         slideTimer = setTimeout(() => poll(true), Math.max(3, item.duration_sec || 12) * 1000);
       }
@@ -385,9 +393,12 @@
         const playlistLen = d.playlist_length || 1;
         const muted = c.muted !== false;
         const paused = !!c.paused;
+        const onlineNow = typeof d.online === 'boolean' ? d.online : lastOnline;
+        const netRecovered = lastOnline === false && onlineNow === true;
+        if (typeof d.online === 'boolean') lastOnline = d.online;
         currentMuted = muted;
         currentPaused = paused;
-        const rel = c.reload_seq !== undefined && c.reload_seq !== lastReload;
+        const rel = (c.reload_seq !== undefined && c.reload_seq !== lastReload) || (netRecovered && item.type === 'web');
 
         if (item.embed_mode === 'chromium_native' && item.play_url && !item.play_url.startsWith('/widgets/')) {
           clearSlideTimer();
@@ -417,7 +428,7 @@
           }
           preloadNext(d.next_item);
           if (paused) clearSlideTimer();
-          else if (!slideTimer && playlistLen > 1 && item.type !== 'video') {
+          else if (!slideTimer && playlistLen > 1 && item.type !== 'video' && item.type !== 'web') {
             scheduleAdvance(item, activeEl, playlistLen, false);
           }
           return;
@@ -459,6 +470,7 @@
         activeKey = key;
         activeType = item.type;
         activeUrl = item.play_url || '';
+        activePlaylistLen = playlistLen;
 
         const cleanupDelay = isVideoSwap ? 150 : 550;
         const oldLayers = Array.from(stage.children).filter((x) => x !== newEl);
@@ -478,8 +490,44 @@
       }
     }
 
-    poll(false);
-    setInterval(() => poll(false), 2000);
+    function scheduleNextPoll() {
+      if (pollTimer) clearTimeout(pollTimer);
+      const isStaticLink = activeType === 'web';
+      const isLongSingleVideo = activeType === 'video' && activeEl && isFinite(activeEl.duration) && activeEl.duration > 30;
+      const delay = (isStaticLink || isLongSingleVideo) ? 4000 : 2000;
+      pollTimer = setTimeout(async () => {
+        await poll(false);
+        scheduleNextPoll();
+      }, delay);
+    }
+
+    // Watchdog anti-congelamiento de video: si currentTime queda trabado ~8s mientras debería reproducir, reinicia suave
+    setInterval(() => {
+      if (currentPaused || switching || loopRestarting || activeType !== 'video' || !activeEl) {
+        stuckCount = 0;
+        lastVideoTime = -1;
+        return;
+      }
+      if (activeEl.readyState >= 2) {
+        const ct = activeEl.currentTime;
+        if (Math.abs(ct - lastVideoTime) < 0.05) {
+          stuckCount++;
+          if (stuckCount >= 2) {
+            stuckCount = 0;
+            if (activePlaylistLen <= 1 && !activeEl.ended) {
+              restartSingleVideoSeamless(activeEl, activeUrl);
+            } else {
+              poll(true);
+            }
+          }
+        } else {
+          stuckCount = 0;
+          lastVideoTime = ct;
+        }
+      }
+    }, 4000);
+
+    poll(false).finally(scheduleNextPoll);
   </script>
 </body>
 </html>

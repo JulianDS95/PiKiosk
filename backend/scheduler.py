@@ -11,15 +11,25 @@ PRIORITY_WEIGHT = {
 }
 
 
+_NTP_CACHE = {"synced": False, "updated_at": 0.0}
+
+
 def is_ntp_synced() -> bool:
+    import time
+    now = time.time()
+    if now - _NTP_CACHE["updated_at"] < 60.0:
+        return bool(_NTP_CACHE["synced"])
     try:
         out = subprocess.check_output(
             ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
             text=True, timeout=2
         ).strip()
-        return out == "yes"
+        synced = (out == "yes")
     except Exception:
-        return datetime.now().year >= 2025
+        synced = datetime.now().year >= 2025
+    _NTP_CACHE["synced"] = synced
+    _NTP_CACHE["updated_at"] = now
+    return synced
 
 
 def _minutes(hhmm: str) -> int:

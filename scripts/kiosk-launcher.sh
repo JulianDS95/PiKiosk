@@ -183,24 +183,51 @@ wait_for_api || echo "[!] API tardó en responder; cargando escena local de resp
 LOCAL_SCREEN="http://127.0.0.1:${HTTP_PORT}/kiosk-screen.html"
 ACTIVE_KEY=""
 ACTIVE_IS_NATIVE="0"
+LAST_ONLINE="unknown"
+MPV_BIN="$(command -v mpv || true)"
+
+start_mpv_bg() {
+  local muted="$1"
+  shift
+  local mpv_mute="--mute=yes"
+  [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
+  local loop_flag="--loop-playlist=inf"
+  [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
+  echo "[*] Reproduciendo en mpv nativo ($# video/s, 0 frames negros, bajo consumo RAM)"
+  "${MPV_BIN}" --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+    --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
+    ${loop_flag} --gapless-audio=yes \
+    --keep-open=no --image-display-duration=inf "$@" &
+  CHROME_PID=$!
+}
 
 while true; do
   STATE_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/player/state" 2>/dev/null || echo '{}')"
   MODE="$(echo "${STATE_JSON}" | jq -r '.mode // "schedule"')"
   PAIRING_REQ="$(echo "${STATE_JSON}" | jq -r '.pairing_required // false')"
+  PAUSED="$(echo "${STATE_JSON}" | jq -r '.paused // false')"
+  MUTED="$(echo "${STATE_JSON}" | jq -r '.muted // true')"
   MANUAL_URL="$(echo "${STATE_JSON}" | jq -r '.manual_url // ""')"
   EMBED_MODE="$(echo "${STATE_JSON}" | jq -r '.manual_embed_mode // "iframe"')"
   RELOAD_SEQ="$(echo "${STATE_JSON}" | jq -r '.reload_seq // 0')"
+  ONLINE="$(echo "${STATE_JSON}" | jq -r '.online // false')"
+  ALL_LOCAL_VIDEOS="$(echo "${STATE_JSON}" | jq -r '.all_local_videos // false')"
 
-  if [[ "${PLAYBACK_MODE}" == "native_mpv" && "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" ]]; then
-    CUR_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/player/current" 2>/dev/null || echo '{}')"
-    MEDIA_PATH="$(echo "${CUR_JSON}" | jq -r '.local_path // ""')"
-    if [[ -n "${MEDIA_PATH}" && -f "${MEDIA_PATH}" ]]; then
-      stop_child
-      echo "[*] Reproduciendo en mpv nativo: ${MEDIA_PATH}"
-      mpv --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
-        --cursor-autohide=always --hwdec="${MPV_HWDEC}" --loop-playlist=inf "${MEDIA_PATH}" || true
-      ACTIVE_KEY=""
+  # Usar mpv nativo automáticamente para loops de solo videos locales (mejor RAM, 0 frames negros, sin cursor)
+  if [[ -n "${MPV_BIN}" && "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]] && \
+     [[ "${ALL_LOCAL_VIDEOS}" == "true" || "${PLAYBACK_MODE}" == "native_mpv" ]]; then
+    mapfile -t VIDEO_LIST < <(echo "${STATE_JSON}" | jq -r '.playlist_paths[]?' | while IFS= read -r p; do [[ -f "$p" ]] && echo "$p"; done)
+    if [[ "${#VIDEO_LIST[@]}" -gt 0 ]]; then
+      LIST_SIG="$(printf '%s|' "${VIDEO_LIST[@]}")"
+      DESIRED_KEY="mpv|${MUTED}|${RELOAD_SEQ}|${LIST_SIG}"
+      if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+        stop_child
+        ACTIVE_KEY="${DESIRED_KEY}"
+        ACTIVE_IS_NATIVE="0"
+        start_mpv_bg "${MUTED}" "${VIDEO_LIST[@]}"
+      fi
+      LAST_ONLINE="${ONLINE}"
+      sleep 2
       continue
     fi
   fi
@@ -212,9 +239,14 @@ while true; do
     IS_NATIVE="1"
   fi
 
-  # En modo nativo reiniciamos si cambia URL o reload_seq; en kiosk-screen.html solo si cambia modo (él mismo maneja recargas)
+  # En modo nativo reiniciamos si cambia URL, reload_seq o si vuelve Internet (offline -> online)
   if [[ "${IS_NATIVE}" == "1" ]]; then
-    DESIRED_KEY="native|${TARGET_URL}|${RELOAD_SEQ}"
+    NET_RECOVER=""
+    if [[ "${LAST_ONLINE}" == "false" && "${ONLINE}" == "true" ]]; then
+      NET_RECOVER="|netup-$(date +%s)"
+      echo "[*] Internet recuperado; recargando página web nativa."
+    fi
+    DESIRED_KEY="native|${TARGET_URL}|${RELOAD_SEQ}${NET_RECOVER}"
   else
     DESIRED_KEY="local|${TARGET_URL}"
   fi
@@ -226,5 +258,6 @@ while true; do
     start_chromium_bg "${TARGET_URL}"
   fi
 
+  LAST_ONLINE="${ONLINE}"
   sleep 2
 done

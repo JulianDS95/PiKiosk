@@ -61,10 +61,11 @@ class AssetItem(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
     type: Literal["video", "image", "web", "html_pack", "audio", "widget"]
     source_url: str = Field(..., min_length=1, max_length=1024)
-    duration_sec: int = Field(default=15, ge=3, le=3600)
+    duration_sec: int = Field(default=15, ge=0, le=3600)
     sha256: str = Field(default="")
     muted: bool = True
     embed_mode: Literal["iframe", "chromium_native"] = "iframe"
+    optimized: str = Field(default="")
 
     @field_validator("id")
     @classmethod
@@ -113,7 +114,7 @@ class PlayerControlRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     embed_mode: Literal["auto", "iframe", "chromium_native"] = "auto"
     add_to_schedule: bool = False
-    duration_sec: int = Field(default=20, ge=3, le=3600)
+    duration_sec: int = Field(default=0, ge=0, le=3600)
 
     @field_validator("url")
     @classmethod

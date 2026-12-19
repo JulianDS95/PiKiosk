@@ -69,8 +69,8 @@
           <span id="probeResult" class="muted small"></span>
         </div>
         <label class="inline-check">
-          <input id="webAddToSchedule" type="checkbox" checked />
-          Agregar también a la Agenda Base
+          <input id="webAddToSchedule" type="checkbox" />
+          Guardar link en la lista de contenidos
         </label>
         <button type="submit" class="btn-primary">Reproducir página ahora</button>
         <p id="ctrlMsg" class="muted small status-msg"></p>
@@ -165,9 +165,14 @@
 
       <div class="card">
         <strong>Flota, OTA y mantenimiento</strong>
+        <div id="otaBox" class="muted small">Auto-OTA activo (revisa GitHub cada 2 min).</div>
+        <div id="otaInstallWarn" class="warn-box" style="display:none;">
+          Este commit cambió <code>install.sh</code> o servicios de sistema. Para aplicar esos cambios ejecuta en la Pi:
+          <code>cd ~/PiKiosk &amp;&amp; sudo bash install.sh &amp;&amp; sudo reboot</code>
+        </div>
         <div class="controls-grid">
           <button type="button" id="btnExportFleet" class="btn-secondary">Exportar JSON</button>
-          <button type="button" id="btnOta" class="btn-secondary">Actualizar OTA</button>
+          <button type="button" id="btnOta" class="btn-primary">Actualizar ahora</button>
           <button type="button" id="btnRebootPi" class="btn-danger">Reiniciar Pi</button>
         </div>
         <p id="sysMsg" class="muted small status-msg"></p>

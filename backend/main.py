@@ -155,6 +155,8 @@ def _detect_local_ip(wifi_ip: str = "") -> str:
 
 
 _WIFI_CACHE = {"online": False, "ip": "", "updated_at": 0.0}
+_HW_CACHE = {"temp_c": None, "throttled": "N/A", "updated_at": 0.0}
+_OPTIMIZE_LOCK = threading.Lock()
 
 
 def _quick_online_check() -> bool:
@@ -165,6 +167,23 @@ def _quick_online_check() -> bool:
         except OSError:
             continue
     return False
+
+
+def _refresh_hw_cache_once() -> None:
+    temp_c = None
+    throttled = "N/A"
+    try:
+        t = subprocess.check_output(["vcgencmd", "measure_temp"], text=True, timeout=2).strip()
+        temp_c = float(t.replace("temp=", "").replace("'C", ""))
+        throttled = subprocess.check_output(["vcgencmd", "get_throttled"], text=True, timeout=2).strip()
+    except Exception:
+        try:
+            temp_c = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text().strip()) / 1000.0, 1)
+        except OSError:
+            pass
+    _HW_CACHE["temp_c"] = temp_c
+    _HW_CACHE["throttled"] = throttled
+    _HW_CACHE["updated_at"] = time.time()
 
 
 def _refresh_wifi_cache_once() -> None:
@@ -181,6 +200,10 @@ def _wifi_cache_worker() -> None:
             _refresh_wifi_cache_once()
         except Exception:
             pass
+        try:
+            _refresh_hw_cache_once()
+        except Exception:
+            pass
         time.sleep(15)
 
 
@@ -191,6 +214,79 @@ def _get_wifi_status_fast() -> dict:
     if not _WIFI_CACHE["ip"]:
         _WIFI_CACHE["ip"] = _detect_local_ip("")
     return {"online": bool(_WIFI_CACHE["online"]), "ip": _WIFI_CACHE["ip"]}
+
+
+def _optimize_video_async(asset_id: str, file_path: Path) -> None:
+    def _job() -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            _set_asset_optimized(asset_id, "skipped")
+            return
+        hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720"})
+        max_w = 1920 if "1920" in str(hw.get("max_res", "")) else 1280
+        tmp_out = DATA_DIR / "tmp" / f"{asset_id}.opt.mp4"
+        with _OPTIMIZE_LOCK:
+            try:
+                cmd = [
+                    ffmpeg_bin, "-y", "-i", str(file_path),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "15",
+                    "-vf", f"scale='min({max_w},iw)':-2",
+                    "-movflags", "+faststart",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-threads", "2",
+                    str(tmp_out),
+                ]
+                proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+                if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 10240:
+                    tmp_out.unlink(missing_ok=True)
+                    _set_asset_optimized(asset_id, "skipped")
+                    return
+                new_final = file_path.with_suffix(".mp4")
+                os.replace(tmp_out, new_final)
+                if new_final != file_path and file_path.exists():
+                    file_path.unlink(missing_ok=True)
+                import hashlib
+                h = hashlib.sha256()
+                with new_final.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(262144), b""):
+                        h.update(chunk)
+                new_sha = h.hexdigest()
+                new_url = f"/cache/{new_final.name}"
+                entry = cache.manifest.get("entries", {}).get(asset_id)
+                if entry:
+                    entry["local_path"] = str(new_final)
+                    entry["local_url"] = new_url
+                    entry["size_bytes"] = new_final.stat().st_size
+                    entry["sha256"] = new_sha
+                    cache._save()
+                bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+                for a in bundle.get("assets", []):
+                    if a.get("id") == asset_id:
+                        a["source_url"] = new_url
+                        a["sha256"] = new_sha
+                        a["optimized"] = "done"
+                write_json_atomic(SCHEDULE_PATH, bundle, backup=False)
+                PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+                _save_player_state()
+                logger.log("INFO", "cache", f"Video optimizado H.264 faststart: {asset_id} ({new_final.stat().st_size} B)")
+            except Exception as exc:
+                tmp_out.unlink(missing_ok=True)
+                _set_asset_optimized(asset_id, "skipped")
+                logger.log("WARN", "cache", f"No se pudo optimizar {asset_id}: {exc}")
+
+    threading.Thread(target=_job, daemon=True).start()
+
+
+def _set_asset_optimized(asset_id: str, status: str) -> None:
+    bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+    changed = False
+    for a in bundle.get("assets", []):
+        if a.get("id") == asset_id:
+            a["optimized"] = status
+            changed = True
+    if changed:
+        write_json_atomic(SCHEDULE_PATH, bundle, backup=False)
 
 
 def _build_pairing_info(wifi: dict | None = None) -> dict:
@@ -271,17 +367,8 @@ def system_health():
                 mem_avail = int(line.split()[1]) // 1024
     except OSError:
         pass
-    temp_c = None
-    throttled = "N/A"
-    try:
-        t = subprocess.check_output(["vcgencmd", "measure_temp"], text=True, timeout=2).strip()
-        temp_c = float(t.replace("temp=", "").replace("'C", ""))
-        throttled = subprocess.check_output(["vcgencmd", "get_throttled"], text=True, timeout=2).strip()
-    except Exception:
-        try:
-            temp_c = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text().strip()) / 1000.0, 1)
-        except OSError:
-            pass
+    temp_c = _HW_CACHE.get("temp_c")
+    throttled = _HW_CACHE.get("throttled", "N/A")
     usage = shutil.disk_usage(DATA_DIR)
     uptime_sec = 0
     try:
@@ -408,7 +495,25 @@ async def probe_url(body: UrlProbeRequest, _user: str = Depends(require_auth)):
 # --- Control de reproducción ---
 @app.get("/api/player/state")
 def player_state():
-    return {**PLAYER_STATE, "pairing_required": PAIRING_STATE["pairing_required"], "cursor": PLAYLIST_CURSOR["index"]}
+    wifi = _get_wifi_status_fast()
+    bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+    evaluated = evaluate_active_playlist(
+        bundle,
+        cache.manifest.get("entries", {}),
+        cfg.get("timezone", "America/Argentina/Buenos_Aires"),
+        bool(wifi.get("online", False)),
+    )
+    pl = evaluated["playlist"]
+    video_paths = [str(it.get("local_path", "")) for it in pl if it.get("type") == "video" and it.get("local_path") and Path(str(it.get("local_path", ""))).is_file()]
+    all_local_videos = bool(pl) and len(video_paths) == len(pl)
+    return {
+        **PLAYER_STATE,
+        "pairing_required": PAIRING_STATE["pairing_required"],
+        "cursor": PLAYLIST_CURSOR["index"],
+        "online": bool(wifi.get("online", False)),
+        "all_local_videos": all_local_videos,
+        "playlist_paths": video_paths if all_local_videos else [],
+    }
 
 
 @app.post("/api/player/control")
@@ -440,27 +545,37 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
     elif act == "play_asset" and body.asset_id:
         bundle = _ensure_base_schedule(read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []}))
-        exists = any(a.get("id") == body.asset_id for a in bundle.get("assets", []))
-        if not exists:
+        target = next((a for a in bundle.get("assets", []) if a.get("id") == body.asset_id), None)
+        if not target:
             raise HTTPException(status_code=404, detail="Contenido no encontrado.")
-        base_rule = bundle["schedules"][0]
-        if body.asset_id not in base_rule.get("asset_ids", []):
-            base_rule.setdefault("asset_ids", []).append(body.asset_id)
-            write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
-        wifi = _get_wifi_status_fast()
-        evaluated = evaluate_active_playlist(
-            bundle,
-            cache.manifest.get("entries", {}),
-            cfg.get("timezone", "America/Argentina/Buenos_Aires"),
-            bool(wifi.get("online", False)),
-        )
-        pl = evaluated["playlist"]
-        target_idx = next((i for i, item in enumerate(pl) if item.get("id") == body.asset_id), 0)
-        PLAYLIST_CURSOR["index"] = target_idx
-        PLAYER_STATE["mode"] = "schedule"
-        PLAYER_STATE["paused"] = False
-        PAIRING_STATE["pairing_required"] = False
-        PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+        if target.get("type") == "web":
+            # Los links web no tienen duración: se reproducen de forma continua
+            PLAYER_STATE["manual_url"] = target["source_url"]
+            PLAYER_STATE["manual_title"] = target.get("title") or target["source_url"]
+            PLAYER_STATE["manual_embed_mode"] = target.get("embed_mode", "iframe")
+            PLAYER_STATE["mode"] = "url"
+            PLAYER_STATE["paused"] = False
+            PAIRING_STATE["pairing_required"] = False
+            PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+        else:
+            base_rule = bundle["schedules"][0]
+            if body.asset_id not in base_rule.get("asset_ids", []):
+                base_rule.setdefault("asset_ids", []).append(body.asset_id)
+                write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
+            wifi = _get_wifi_status_fast()
+            evaluated = evaluate_active_playlist(
+                bundle,
+                cache.manifest.get("entries", {}),
+                cfg.get("timezone", "America/Argentina/Buenos_Aires"),
+                bool(wifi.get("online", False)),
+            )
+            pl = evaluated["playlist"]
+            target_idx = next((i for i, item in enumerate(pl) if item.get("id") == body.asset_id), 0)
+            PLAYLIST_CURSOR["index"] = target_idx
+            PLAYER_STATE["mode"] = "schedule"
+            PLAYER_STATE["paused"] = False
+            PAIRING_STATE["pairing_required"] = False
+            PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
     elif act == "set_url":
         url = (body.url or "").strip()
         if not url:
@@ -492,7 +607,7 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
                 "title": title,
                 "type": "widget" if url.startswith("/widgets/") else "web",
                 "source_url": url,
-                "duration_sec": body.duration_sec,
+                "duration_sec": (body.duration_sec or 20) if url.startswith("/widgets/") else 0,
                 "sha256": "",
                 "muted": PLAYER_STATE["muted"],
                 "embed_mode": resolved_mode,
@@ -533,9 +648,11 @@ def player_current(advance: bool = False):
         }
 
     if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
+        wifi = _get_wifi_status_fast()
         return {
             "pairing_required": False,
             "fallback": False,
+            "online": bool(wifi.get("online", False)),
             "playlist_length": 1,
             "index": 0,
             "control": PLAYER_STATE,
@@ -546,7 +663,7 @@ def player_current(advance: bool = False):
                 "play_url": PLAYER_STATE["manual_url"],
                 "source_url": PLAYER_STATE["manual_url"],
                 "embed_mode": PLAYER_STATE.get("manual_embed_mode", "iframe"),
-                "duration_sec": 300,
+                "duration_sec": 0,
                 "muted": PLAYER_STATE.get("muted", True),
             },
             "next_item": None,
@@ -583,6 +700,7 @@ def player_current(advance: bool = False):
     return {
         "pairing_required": False,
         "fallback": False,
+        "online": bool(wifi.get("online", False)),
         "playlist_length": len(playlist),
         "index": idx,
         "control": PLAYER_STATE,
@@ -611,9 +729,15 @@ async def upload_media(file: UploadFile = File(...), _user: str = Depends(requir
         "sha256": saved["sha256"],
         "muted": PLAYER_STATE.get("muted", True),
         "embed_mode": "iframe",
+        "optimized": "pending" if saved["type"] == "video" else "",
     })
     bundle["schedules"][0].setdefault("asset_ids", []).append(saved["id"])
     write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
+
+    if saved["type"] == "video":
+        entry = cache.manifest.get("entries", {}).get(saved["id"], {})
+        if entry.get("local_path"):
+            _optimize_video_async(saved["id"], Path(entry["local_path"]))
 
     # Si estaba esperando el primer contenido (QR) o en pausa de bienvenida, iniciar el loop de inmediato
     if not had_assets or PAIRING_STATE.get("pairing_required") or PLAYER_STATE.get("mode") == "pairing":
@@ -624,7 +748,7 @@ async def upload_media(file: UploadFile = File(...), _user: str = Depends(requir
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
         _save_player_state()
 
-    return {"ok": True, "asset": saved, "auto_started": not had_assets}
+    return {"ok": True, "asset": saved, "auto_started": not had_assets, "optimizing": saved["type"] == "video"}
 
 
 @app.delete("/api/media/{asset_id}")
@@ -761,9 +885,18 @@ def fleet_import(payload: dict, _user: str = Depends(require_auth)):
 
 @app.post("/api/fleet/ota")
 def fleet_ota(_user: str = Depends(require_auth)):
-    res = _run_json_cmd(["sudo", "-n", OTA_SCRIPT, "update"], timeout=90)
-    logger.log("INFO" if res.get("ok") else "ERROR", "ota", f"Resultado OTA: {res}")
-    return res
+    try:
+        subprocess.Popen(
+            ["sudo", "-n", OTA_SCRIPT, "update"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        logger.log("INFO", "ota", "Verificación/actualización OTA disparada desde el portal.")
+        return {"ok": True, "started": True, "message": "Buscando cambios en GitHub en segundo plano…"}
+    except Exception as exc:
+        logger.log("ERROR", "ota", f"Error al iniciar OTA: {exc}")
+        return {"ok": False, "error": str(exc)}
 
 
 @app.post("/api/pairing/reset")
