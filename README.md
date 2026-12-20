@@ -124,6 +124,7 @@ Solo cuando generes un `.zip` nuevo y quieras publicarlo en [github.com/JulianDS
 - **DRM / Widevine:** streams protegidos (Netflix, Prime, Disney+) requieren CDM propietario y soporte HDCP. Usar video libre (MP4 H.264/HEVC, WebM, HLS sin DRM).
 - **Cabeceras `X-Frame-Options` / CSP:** se detectan automáticamente con `POST /api/url/probe` para abrir en Chromium kiosco nativo en vez de `iframe`.
 - **Túneles gratuitos:** Cloudflare Quick Tunnel entrega URLs aleatorias `trycloudflare.com` sin SLA fijo. Para producción usar Cloudflare Named Tunnel, Tailscale o `backend/relay_client.py`.
+- **Raspberry Pi 1 (Model B+ Rev 1.2) / Pi Zero W (ARMv6 sin NEON):** Debian y Chromium eliminaron el soporte sin NEON, por lo que Chromium muestra el cartel *"The hardware on this system lacks support for NEON SIMD extensions"*. PiKiosk lo detecta automáticamente y usa **modo liviano sin Chromium** (`mpv` + `feh` + QR en PNG + `netsurf-gtk` opcional) para imágenes, videos y emparejamiento QR sin ese error. Las páginas web modernas con JS pesado requieren Pi 2 / Zero 2 W / 3 / 4 / 5.
 - **Memoria en Pi 2 / Pi 3 A+ / Zero 2 W / Pi 4 1 GB:** con 512 MB–1 GB RAM, el sistema optimiza los videos a 720p H.264 y activa `mpv` automáticamente cuando la lista contiene solo videos locales.
 - **Reloj sin batería RTC:** `scheduler.py` aplica *drift guard* hasta sincronizar NTP (con resultado cacheado en memoria).
 - **Desgaste microSD:** `journald` acotado en RAM, cachés de navegador en `tmpfs` y métricas del sistema cacheadas en segundo plano.

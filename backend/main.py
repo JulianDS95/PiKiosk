@@ -222,7 +222,10 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
         if not ffmpeg_bin:
             _set_asset_optimized(asset_id, "skipped")
             return
-        hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720"})
+        hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720", "has_neon": True})
+        if hw.get("has_neon") is False:
+            _set_asset_optimized(asset_id, "skipped")
+            return
         max_w = 1920 if "1920" in str(hw.get("max_res", "")) else 1280
         tmp_out = DATA_DIR / "tmp" / f"{asset_id}.opt.mp4"
         with _OPTIMIZE_LOCK:
@@ -505,14 +508,26 @@ def player_state():
     )
     pl = evaluated["playlist"]
     video_paths = [str(it.get("local_path", "")) for it in pl if it.get("type") == "video" and it.get("local_path") and Path(str(it.get("local_path", ""))).is_file()]
+    image_paths = [str(it.get("local_path", "")) for it in pl if it.get("type") == "image" and it.get("local_path") and Path(str(it.get("local_path", ""))).is_file()]
+    media_paths = [str(it.get("local_path", "")) for it in pl if it.get("type") in {"video", "image"} and it.get("local_path") and Path(str(it.get("local_path", ""))).is_file()]
     all_local_videos = bool(pl) and len(video_paths) == len(pl)
+    all_local_images = bool(pl) and len(image_paths) == len(pl)
+    img_dur = next((int(it.get("duration_sec", 12) or 12) for it in pl if it.get("type") == "image"), 12)
+    pairing = _build_pairing_info(wifi)
     return {
         **PLAYER_STATE,
         "pairing_required": PAIRING_STATE["pairing_required"],
         "cursor": PLAYLIST_CURSOR["index"],
         "online": bool(wifi.get("online", False)),
         "all_local_videos": all_local_videos,
+        "all_local_images": all_local_images,
+        "image_duration_sec": max(3, img_dur),
         "playlist_paths": video_paths if all_local_videos else [],
+        "media_paths": media_paths,
+        "pairing_ip": pairing.get("ip", "192.168.42.1"),
+        "pairing_url": pairing.get("local_base_url", "http://192.168.42.1:8080"),
+        "pairing_hostname": pairing.get("hostname", "rpi-kiosk"),
+        "ap_ssid": pairing.get("ap_ssid", ""),
     }
 
 

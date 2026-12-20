@@ -37,12 +37,24 @@ mkdir -p "${BACKUP_DIR}"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-CHROME_PKG="chromium"
-apt-cache show chromium >/dev/null 2>&1 || CHROME_PKG="chromium-browser"
+ARCH_NOW="$(uname -m)"
+HAS_NEON=true
+if [[ "${ARCH_NOW}" == "armv6l" ]] || ([[ "${ARCH_NOW}" != "aarch64" && "${ARCH_NOW}" != "x86_64" ]] && ! grep -qwE 'neon|asimd' /proc/cpuinfo 2>/dev/null); then
+  HAS_NEON=false
+fi
+
+if [[ "${HAS_NEON}" == "true" ]]; then
+  CHROME_PKG="chromium"
+  apt-cache show chromium >/dev/null 2>&1 || CHROME_PKG="chromium-browser"
+  BROWSER_PKGS=("${CHROME_PKG}" ffmpeg)
+else
+  echo "[*] Detectado hardware sin NEON (${ARCH_NOW}): omitiendo Chromium y usando mpv/feh/QR PNG."
+  BROWSER_PKGS=(feh python3-pil python3-qrcode fonts-dejavu-core netsurf-gtk)
+fi
 
 apt-get install -y --no-install-recommends \
   python3 python3-venv python3-pip python3-pam libpam0g git \
-  mpv ffmpeg "${CHROME_PKG}" \
+  mpv "${BROWSER_PKGS[@]}" \
   network-manager hostapd dnsmasq avahi-daemon \
   curl jq iproute2 iputils-ping ca-certificates unzip openssl \
   unclutter x11-xserver-utils xdotool wlr-randr \

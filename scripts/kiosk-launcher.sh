@@ -23,10 +23,23 @@ DISPLAY_SERVER="$(jq -r '.display_server // "x11"' "${HW_PROFILE}" 2>/dev/null |
 MPV_HWDEC="$(jq -r '.mpv_hwdec // "auto-safe"' "${HW_PROFILE}" 2>/dev/null || echo "auto-safe")"
 CHROMIUM_EXTRA="$(jq -r '.chromium_extra // ""' "${HW_PROFILE}" 2>/dev/null || echo "")"
 
+HAS_NEON="$(jq -r 'if .has_neon == null then true else .has_neon end' "${HW_PROFILE}" 2>/dev/null || echo "true")"
+SYS_ARCH="$(uname -m)"
+if [[ "${SYS_ARCH}" == "armv6l" ]] || ([[ "${SYS_ARCH}" != "aarch64" && "${SYS_ARCH}" != "x86_64" ]] && ! grep -qwE 'neon|asimd' /proc/cpuinfo 2>/dev/null); then
+  HAS_NEON="false"
+fi
+
 CHROME_BIN="$(command -v chromium || command -v chromium-browser || true)"
-if [[ -z "${CHROME_BIN}" ]]; then
+MPV_BIN="$(command -v mpv || true)"
+FEH_BIN="$(command -v feh || true)"
+NETSURF_BIN="$(command -v netsurf-gtk || command -v netsurf || true)"
+RENDER_PY="/opt/rpi-kiosk/scripts/render-pairing-png.py"
+if [[ "${HAS_NEON}" == "true" && -z "${CHROME_BIN}" ]]; then
   echo "[!] No se encontró chromium ni chromium-browser instalado." >&2
   exit 1
+fi
+if [[ "${HAS_NEON}" == "false" ]]; then
+  echo "[*] Hardware sin NEON (ej. Raspberry Pi 1 / Zero W ARMv6): usando modo liviano mpv/feh sin Chromium."
 fi
 
 USER_UID="$(id -u)"
@@ -185,6 +198,52 @@ ACTIVE_KEY=""
 ACTIVE_IS_NATIVE="0"
 LAST_ONLINE="unknown"
 MPV_BIN="$(command -v mpv || true)"
+PAIRING_PNG="/var/lib/rpi-kiosk/tmp/pairing_qr.png"
+INFO_PNG="/var/lib/rpi-kiosk/tmp/info_card.png"
+LAST_PAIRING_SIG=""
+
+pick_python_with_pil() {
+  if [[ -x /opt/rpi-kiosk/venv/bin/python3 ]] && /opt/rpi-kiosk/venv/bin/python3 -c "import PIL, qrcode" >/dev/null 2>&1; then
+    echo "/opt/rpi-kiosk/venv/bin/python3"
+  else
+    echo "python3"
+  fi
+}
+
+render_pairing_card() {
+  local ip="$1" url="$2" host="$3" ap_ssid="$4" online="$5"
+  local py_bin
+  py_bin="$(pick_python_with_pil)"
+  mkdir -p "$(dirname "${PAIRING_PNG}")"
+  "${py_bin}" "${RENDER_PY}" --pairing "${ip}" "${url}" "${host}" "${ap_ssid}" "${online}" "${PAIRING_PNG}" >/dev/null 2>&1 || true
+}
+
+render_info_card() {
+  local title="$1" subtitle="$2" detail="$3"
+  local py_bin
+  py_bin="$(pick_python_with_pil)"
+  mkdir -p "$(dirname "${INFO_PNG}")"
+  "${py_bin}" "${RENDER_PY}" --info "${title}" "${subtitle}" "${detail}" "${INFO_PNG}" >/dev/null 2>&1 || true
+}
+
+start_image_bg() {
+  local delay="$1"
+  shift
+  if [[ -n "${FEH_BIN}" && "${DISPLAY_SERVER}" == "x11" ]]; then
+    if [[ "$#" -eq 1 ]]; then
+      "${FEH_BIN}" --fullscreen --hide-pointer --auto-zoom --borderless --no-menus --reload 3 "$@" &
+    else
+      "${FEH_BIN}" --fullscreen --hide-pointer --auto-zoom --borderless --no-menus --slideshow-delay "${delay}" "$@" &
+    fi
+    CHROME_PID=$!
+  elif [[ -n "${MPV_BIN}" ]]; then
+    local loop_flag="--loop-playlist=inf"
+    [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
+    "${MPV_BIN}" --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+      --cursor-autohide=always --image-display-duration="${delay}" ${loop_flag} "$@" &
+    CHROME_PID=$!
+  fi
+}
 
 start_mpv_bg() {
   local muted="$1"
@@ -193,11 +252,11 @@ start_mpv_bg() {
   [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
   local loop_flag="--loop-playlist=inf"
   [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
-  echo "[*] Reproduciendo en mpv nativo ($# video/s, 0 frames negros, bajo consumo RAM)"
+  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, 0 frames negros, bajo consumo RAM)"
   "${MPV_BIN}" --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
     --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
     ${loop_flag} --gapless-audio=yes \
-    --keep-open=no --image-display-duration=inf "$@" &
+    --keep-open=no --image-display-duration=12 "$@" &
   CHROME_PID=$!
 }
 
@@ -212,6 +271,75 @@ while true; do
   RELOAD_SEQ="$(echo "${STATE_JSON}" | jq -r '.reload_seq // 0')"
   ONLINE="$(echo "${STATE_JSON}" | jq -r '.online // false')"
   ALL_LOCAL_VIDEOS="$(echo "${STATE_JSON}" | jq -r '.all_local_videos // false')"
+  ALL_LOCAL_IMAGES="$(echo "${STATE_JSON}" | jq -r '.all_local_images // false')"
+  IMG_DELAY="$(echo "${STATE_JSON}" | jq -r '.image_duration_sec // 12')"
+  P_IP="$(echo "${STATE_JSON}" | jq -r '.pairing_ip // "192.168.42.1"')"
+  P_URL="$(echo "${STATE_JSON}" | jq -r '.pairing_url // "http://192.168.42.1:8080"')"
+  P_HOST="$(echo "${STATE_JSON}" | jq -r '.pairing_hostname // "pikiosk"')"
+  P_AP="$(echo "${STATE_JSON}" | jq -r '.ap_ssid // ""')"
+
+  # Modo sin NEON (Raspberry Pi 1 Model B+ Rev 1.2 / Pi Zero W ARMv6): nunca abrir Chromium
+  if [[ "${HAS_NEON}" == "false" ]]; then
+    if [[ "${MODE}" == "url" && -n "${MANUAL_URL}" && "${PAIRING_REQ}" != "true" ]]; then
+      if [[ -n "${NETSURF_BIN}" ]]; then
+        DESIRED_KEY="netsurf|${MANUAL_URL}|${RELOAD_SEQ}"
+        if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+          stop_child
+          ACTIVE_KEY="${DESIRED_KEY}"
+          "${NETSURF_BIN}" -f "${MANUAL_URL}" &
+          CHROME_PID=$!
+        fi
+      else
+        DESIRED_KEY="no_neon_url|${MANUAL_URL}"
+        if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+          stop_child
+          ACTIVE_KEY="${DESIRED_KEY}"
+          render_info_card "Web no disponible en Pi 1 (sin NEON)" "Este modelo ARMv6 no soporta Chromium moderno. Sube imágenes o videos desde el portal." "${MANUAL_URL}"
+          start_image_bg 60 "${INFO_PNG}"
+        fi
+      fi
+      sleep 2
+      continue
+    fi
+
+    if [[ "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]]; then
+      mapfile -t MEDIA_LIST < <(echo "${STATE_JSON}" | jq -r '.media_paths[]?' | while IFS= read -r p; do [[ -f "$p" ]] && echo "$p"; done)
+      if [[ "${#MEDIA_LIST[@]}" -gt 0 ]]; then
+        LIST_SIG="$(printf '%s|' "${MEDIA_LIST[@]}")"
+        if [[ "${ALL_LOCAL_IMAGES}" == "true" && -n "${FEH_BIN}" ]]; then
+          DESIRED_KEY="feh|${IMG_DELAY}|${RELOAD_SEQ}|${LIST_SIG}"
+          if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+            stop_child
+            ACTIVE_KEY="${DESIRED_KEY}"
+            start_image_bg "${IMG_DELAY}" "${MEDIA_LIST[@]}"
+          fi
+        else
+          DESIRED_KEY="mpv_arm6|${MUTED}|${RELOAD_SEQ}|${LIST_SIG}"
+          if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+            stop_child
+            ACTIVE_KEY="${DESIRED_KEY}"
+            start_mpv_bg "${MUTED}" "${MEDIA_LIST[@]}"
+          fi
+        fi
+        sleep 2
+        continue
+      fi
+    fi
+
+    P_SIG="${P_IP}|${P_URL}|${P_HOST}|${P_AP}|${ONLINE}"
+    if [[ "${P_SIG}" != "${LAST_PAIRING_SIG}" || ! -f "${PAIRING_PNG}" ]]; then
+      LAST_PAIRING_SIG="${P_SIG}"
+      render_pairing_card "${P_IP}" "${P_URL}" "${P_HOST}" "${P_AP}" "${ONLINE}"
+    fi
+    DESIRED_KEY="qr_png|${P_SIG}"
+    if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
+      stop_child
+      ACTIVE_KEY="${DESIRED_KEY}"
+      start_image_bg 60 "${PAIRING_PNG}"
+    fi
+    sleep 2
+    continue
+  fi
 
   # Usar mpv nativo automáticamente para loops de solo videos locales (mejor RAM, 0 frames negros, sin cursor)
   if [[ -n "${MPV_BIN}" && "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]] && \
