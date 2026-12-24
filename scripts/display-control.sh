@@ -3,23 +3,111 @@
 set -euo pipefail
 
 CMD="${1:-status}"
+CONFIG="${KIOSK_CONFIG:-/etc/rpi-kiosk/kiosk.json}"
 DISPLAY_SERVER="$(jq -r '.display_server // "x11"' /etc/rpi-kiosk/hw-profile.json 2>/dev/null || echo 'x11')"
+SOCK_USER=""
+FOUND_XDG=""
+FOUND_WL=""
+FOUND_DISP=""
+FOUND_XAUTH=""
+
+detect_desktop_env() {
+  local wl_sock=""
+  for rd in /run/user/*; do
+    [[ -d "${rd}" ]] || continue
+    wl_sock="$(find "${rd}" -maxdepth 1 -type s -name 'wayland-*' ! -name '*.lock' 2>/dev/null | sort | head -n1 || true)"
+    if [[ -n "${wl_sock}" ]]; then
+      FOUND_XDG="${rd}"
+      FOUND_WL="$(basename "${wl_sock}")"
+      SOCK_USER="$(stat -c '%U' "${wl_sock}" 2>/dev/null || true)"
+      DISPLAY_SERVER="wayland"
+      return 0
+    fi
+  done
+
+  local x_sock=""
+  x_sock="$(find /tmp/.X11-unix -maxdepth 1 -type s -name 'X*' 2>/dev/null | sort | head -n1 || true)"
+  if [[ -n "${x_sock}" ]]; then
+    local x_num="${x_sock##*/X}"
+    FOUND_DISP=":${x_num}"
+    SOCK_USER="$(stat -c '%U' "${x_sock}" 2>/dev/null || true)"
+    if [[ -n "${SOCK_USER}" && "${SOCK_USER}" != "root" ]]; then
+      local uh
+      uh="$(eval echo "~${SOCK_USER}")"
+      [[ -f "${uh}/.Xauthority" ]] && FOUND_XAUTH="${uh}/.Xauthority"
+    fi
+    DISPLAY_SERVER="x11"
+    return 0
+  fi
+
+  if ls /dev/dri/card* >/dev/null 2>&1 || [[ -e /dev/fb0 ]]; then
+    DISPLAY_SERVER="drm"
+  fi
+}
+
+run_in_wayland() {
+  if [[ -n "${SOCK_USER}" && "${SOCK_USER}" != "root" && "$(id -u)" -eq 0 ]] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "${SOCK_USER}" -- env XDG_RUNTIME_DIR="${FOUND_XDG}" WAYLAND_DISPLAY="${FOUND_WL}" "$@"
+  else
+    XDG_RUNTIME_DIR="${FOUND_XDG:-${XDG_RUNTIME_DIR:-}}" WAYLAND_DISPLAY="${FOUND_WL:-${WAYLAND_DISPLAY:-}}" "$@"
+  fi
+}
+
+run_in_x11() {
+  local xauth="${FOUND_XAUTH:-${XAUTHORITY:-}}"
+  if [[ -n "${xauth}" ]]; then
+    DISPLAY="${FOUND_DISP:-:0}" XAUTHORITY="${xauth}" "$@"
+  else
+    DISPLAY="${FOUND_DISP:-:0}" "$@"
+  fi
+}
+
+detect_wayland_output() {
+  run_in_wayland wlr-randr 2>/dev/null | awk '/^[^[:space:]]/ {print $1; exit}' || echo "HDMI-A-1"
+}
+
+detect_x11_output() {
+  run_in_x11 xrandr --query 2>/dev/null | awk '/ connected/ {print $1; exit}' || echo "HDMI-1"
+}
+
+persist_display_config() {
+  local rot="$1"
+  local scale="$2"
+  if [[ -f "${CONFIG}" ]] && command -v jq >/dev/null 2>&1; then
+    jq --argjson rot "${rot}" --argjson sc "${scale}" \
+      '.display = ((.display // {}) + {rotation:$rot, scale:$sc})' "${CONFIG}" > "${CONFIG}.tmp" \
+      && chmod --reference="${CONFIG}" "${CONFIG}.tmp" 2>/dev/null || true
+    if [[ -f "${CONFIG}.tmp" ]]; then
+      chown --reference="${CONFIG}" "${CONFIG}.tmp" 2>/dev/null || true
+      mv "${CONFIG}.tmp" "${CONFIG}"
+    fi
+  fi
+}
+
+detect_desktop_env
 
 apply_rotation() {
   local rot="$1"
   local scale="${2:-1.0}"
+  persist_display_config "${rot}" "${scale}"
   if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="90"
     [[ "${rot}" == "180" ]] && tf="180"
     [[ "${rot}" == "270" ]] && tf="270"
-    wlr-randr --output HDMI-A-1 --transform "${tf}" --scale "${scale}" 2>/dev/null || true
-  elif command -v xrandr >/dev/null 2>&1; then
+    local out
+    out="$(detect_wayland_output)"
+    [[ -z "${out}" ]] && out="HDMI-A-1"
+    run_in_wayland wlr-randr --output "${out}" --transform "${tf}" --scale "${scale}" 2>/dev/null || true
+  elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xrandr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="right"
     [[ "${rot}" == "180" ]] && tf="inverted"
     [[ "${rot}" == "270" ]] && tf="left"
-    DISPLAY=:0 xrandr --output HDMI-1 --rotate "${tf}" 2>/dev/null || true
+    local out
+    out="$(detect_x11_output)"
+    [[ -z "${out}" ]] && out="HDMI-1"
+    run_in_x11 xrandr --output "${out}" --rotate "${tf}" 2>/dev/null || true
   fi
 }
 
@@ -27,10 +115,12 @@ power_on() {
   if command -v cec-client >/dev/null 2>&1; then
     echo "on 0" | cec-client -s -d 1 >/dev/null 2>&1 || true
   fi
-  if [[ "${DISPLAY_SERVER}" == "wayland" ]]; then
-    wlr-randr --output HDMI-A-1 --on 2>/dev/null || true
-  else
-    DISPLAY=:0 xset dpms force on 2>/dev/null || true
+  if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
+    local out
+    out="$(detect_wayland_output)"
+    run_in_wayland wlr-randr --output "${out:-HDMI-A-1}" --on 2>/dev/null || true
+  elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xset >/dev/null 2>&1; then
+    run_in_x11 xset dpms force on 2>/dev/null || true
   fi
 }
 
@@ -38,10 +128,12 @@ power_off() {
   if command -v cec-client >/dev/null 2>&1; then
     echo "standby 0" | cec-client -s -d 1 >/dev/null 2>&1 || true
   fi
-  if [[ "${DISPLAY_SERVER}" == "wayland" ]]; then
-    wlr-randr --output HDMI-A-1 --off 2>/dev/null || true
-  else
-    DISPLAY=:0 xset dpms force off 2>/dev/null || true
+  if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
+    local out
+    out="$(detect_wayland_output)"
+    run_in_wayland wlr-randr --output "${out:-HDMI-A-1}" --off 2>/dev/null || true
+  elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xset >/dev/null 2>&1; then
+    run_in_x11 xset dpms force off 2>/dev/null || true
   fi
 }
 
@@ -49,9 +141,9 @@ take_screenshot() {
   local out="$1"
   mkdir -p "$(dirname "${out}")"
   if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v grim >/dev/null 2>&1; then
-    grim "${out}"
+    run_in_wayland grim "${out}"
   elif command -v scrot >/dev/null 2>&1; then
-    DISPLAY=:0 scrot -o "${out}"
+    run_in_x11 scrot -o "${out}"
   else
     echo "No hay grim ni scrot instalado" >&2
     exit 1

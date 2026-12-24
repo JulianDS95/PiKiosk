@@ -60,6 +60,20 @@
         </div>
       </div>
 
+      <div class="card">
+        <div class="row-between">
+          <strong>Orientación de pantalla</strong>
+          <span id="rotLabel" class="small muted">0° (Horizontal)</span>
+        </div>
+        <div class="rot-row">
+          <button type="button" class="btn-rot" data-rot="0">0°</button>
+          <button type="button" class="btn-rot" data-rot="90">90°</button>
+          <button type="button" class="btn-rot" data-rot="180">180°</button>
+          <button type="button" class="btn-rot" data-rot="270">270°</button>
+        </div>
+        <p id="rotMsg" class="muted small status-msg" style="margin:0;"></p>
+      </div>
+
       <form id="urlForm" class="card">
         <h3 style="margin:0;font-size:15px;">Reproducir página web</h3>
         <input id="webUrlInput" type="text" inputmode="url" required placeholder="https://ejemplo.com/tablero" />
@@ -120,7 +134,10 @@
       </div>
 
       <form id="displayForm" class="card">
-        <strong>Rotación, HDMI-CEC y reinicio semanal</strong>
+        <div class="row-between">
+          <strong>Rotación, HDMI-CEC y reinicio semanal</strong>
+          <span id="rotSysBadge" class="small muted">0°</span>
+        </div>
         <div class="row-2">
           <label>Rotación
             <select id="dispRot">

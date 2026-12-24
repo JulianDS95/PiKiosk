@@ -1,6 +1,6 @@
 """Modelos Pydantic y validación estricta de entradas."""
 import re
-from typing import Literal
+from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
@@ -33,14 +33,14 @@ class UrlProbeRequest(BaseModel):
 
 
 class DisplaySettingsRequest(BaseModel):
-    rotation: Literal[0, 90, 180, 270] = 0
-    scale: float = Field(default=1.0, ge=0.5, le=2.0)
-    cec_enabled: bool = True
-    display_on_time: str = Field(default="07:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
-    display_off_time: str = Field(default="22:00", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    rotation: Optional[Literal[0, 90, 180, 270]] = None
+    scale: Optional[float] = Field(default=None, ge=0.5, le=2.0)
+    cec_enabled: Optional[bool] = None
+    display_on_time: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    display_off_time: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     power_action: Literal["none", "on", "off"] = "none"
-    weekly_reboot_day: int = Field(default=0, ge=-1, le=6)
-    weekly_reboot_time: str = Field(default="03:30", pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    weekly_reboot_day: Optional[int] = Field(default=None, ge=-1, le=6)
+    weekly_reboot_time: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 class WidgetMenuItem(BaseModel):

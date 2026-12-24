@@ -100,7 +100,7 @@ PAIRING_STATE = {
 }
 DISPLAY_SETTINGS = read_json_safe(DISPLAY_STATE_PATH, {
     "rotation": cfg.get("display", {}).get("rotation", 0),
-    "scale": 1.0,
+    "scale": cfg.get("display", {}).get("scale", 1.0),
     "cec_enabled": cfg.get("display", {}).get("cec_enabled", True),
     "display_on_time": cfg.get("display", {}).get("on_time", "07:00"),
     "display_off_time": cfg.get("display", {}).get("off_time", "22:00"),
@@ -528,6 +528,8 @@ def player_state():
         "pairing_url": pairing.get("local_base_url", "http://192.168.42.1:8080"),
         "pairing_hostname": pairing.get("hostname", "rpi-kiosk"),
         "ap_ssid": pairing.get("ap_ssid", ""),
+        "rotation": int(DISPLAY_SETTINGS.get("rotation", 0)),
+        "scale": float(DISPLAY_SETTINGS.get("scale", 1.0)),
     }
 
 
@@ -814,26 +816,49 @@ async def put_schedule(bundle: ScheduleBundle, _user: str = Depends(require_auth
 
 
 # --- Pantalla: rotación, HDMI-CEC, captura en vivo y reinicio ---
+@app.get("/api/system/display")
+def get_display():
+    return {"ok": True, "display": DISPLAY_SETTINGS}
+
+
 @app.post("/api/system/display")
 def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_auth)):
-    DISPLAY_SETTINGS.update({
-        "rotation": body.rotation,
-        "scale": body.scale,
-        "cec_enabled": body.cec_enabled,
-        "display_on_time": body.display_on_time,
-        "display_off_time": body.display_off_time,
-        "weekly_reboot_day": body.weekly_reboot_day,
-        "weekly_reboot_time": body.weekly_reboot_time,
-    })
+    rotate_changed = (body.rotation is not None) or (body.scale is not None)
+    reboot_changed = (body.weekly_reboot_day is not None) or (body.weekly_reboot_time is not None)
+
+    if body.rotation is not None:
+        DISPLAY_SETTINGS["rotation"] = body.rotation
+    if body.scale is not None:
+        DISPLAY_SETTINGS["scale"] = body.scale
+    if body.cec_enabled is not None:
+        DISPLAY_SETTINGS["cec_enabled"] = body.cec_enabled
+    if body.display_on_time is not None:
+        DISPLAY_SETTINGS["display_on_time"] = body.display_on_time
+    if body.display_off_time is not None:
+        DISPLAY_SETTINGS["display_off_time"] = body.display_off_time
+    if body.weekly_reboot_day is not None:
+        DISPLAY_SETTINGS["weekly_reboot_day"] = body.weekly_reboot_day
+    if body.weekly_reboot_time is not None:
+        DISPLAY_SETTINGS["weekly_reboot_time"] = body.weekly_reboot_time
+
     write_json_atomic(DISPLAY_STATE_PATH, DISPLAY_SETTINGS, backup=False)
-    subprocess.run(["sudo", "-n", DISPLAY_SCRIPT, "rotate", str(body.rotation), str(body.scale)], check=False)
+
+    rot_val = int(DISPLAY_SETTINGS.get("rotation", 0))
+    scale_val = float(DISPLAY_SETTINGS.get("scale", 1.0))
+    if rotate_changed:
+        subprocess.run(["sudo", "-n", DISPLAY_SCRIPT, "rotate", str(rot_val), str(scale_val)], check=False)
     if body.power_action in {"on", "off"}:
         subprocess.run(["sudo", "-n", DISPLAY_SCRIPT, f"power-{body.power_action}"], check=False)
-    subprocess.run(
-        ["sudo", "-n", DISPLAY_SCRIPT, "schedule-reboot", str(body.weekly_reboot_day), body.weekly_reboot_time],
-        check=False,
-    )
-    logger.log("INFO", "display", f"Ajustes pantalla aplicados: rotación={body.rotation}°, CEC={body.cec_enabled}")
+    if reboot_changed:
+        subprocess.run(
+            [
+                "sudo", "-n", DISPLAY_SCRIPT, "schedule-reboot",
+                str(DISPLAY_SETTINGS.get("weekly_reboot_day", 0)),
+                str(DISPLAY_SETTINGS.get("weekly_reboot_time", "03:30")),
+            ],
+            check=False,
+        )
+    logger.log("INFO", "display", f"Ajustes pantalla guardados: rotación={rot_val}°, escala={scale_val}")
     return {"ok": True, "display": DISPLAY_SETTINGS}
 
 

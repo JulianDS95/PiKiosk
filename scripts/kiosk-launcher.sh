@@ -220,6 +220,46 @@ detect_and_wait_display || exit 1
 disable_desktop_chrome
 wait_for_api || echo "[!] API tardó en responder; cargando escena local de respaldo."
 
+DISPLAY_STATE_FILE="/var/lib/rpi-kiosk/state/display_settings.json"
+read_saved_rotation() {
+  local r=""
+  [[ -f "${DISPLAY_STATE_FILE}" ]] && r="$(jq -r '.rotation // empty' "${DISPLAY_STATE_FILE}" 2>/dev/null || true)"
+  [[ -z "${r}" && -f "${CONFIG}" ]] && r="$(jq -r '.display.rotation // empty' "${CONFIG}" 2>/dev/null || true)"
+  echo "${r:-0}"
+}
+read_saved_scale() {
+  local s=""
+  [[ -f "${DISPLAY_STATE_FILE}" ]] && s="$(jq -r '.scale // empty' "${DISPLAY_STATE_FILE}" 2>/dev/null || true)"
+  [[ -z "${s}" && -f "${CONFIG}" ]] && s="$(jq -r '.display.scale // empty' "${CONFIG}" 2>/dev/null || true)"
+  echo "${s:-1.0}"
+}
+apply_output_rotation() {
+  local rot="$1"
+  local scale="${2:-1.0}"
+  if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
+    local tf="normal"
+    [[ "${rot}" == "90" ]] && tf="90"
+    [[ "${rot}" == "180" ]] && tf="180"
+    [[ "${rot}" == "270" ]] && tf="270"
+    local out
+    out="$(wlr-randr 2>/dev/null | awk '/^[^[:space:]]/ {print $1; exit}' || true)"
+    wlr-randr --output "${out:-HDMI-A-1}" --transform "${tf}" --scale "${scale}" 2>/dev/null || true
+  elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xrandr >/dev/null 2>&1; then
+    local tf="normal"
+    [[ "${rot}" == "90" ]] && tf="right"
+    [[ "${rot}" == "180" ]] && tf="inverted"
+    [[ "${rot}" == "270" ]] && tf="left"
+    local out
+    out="$(xrandr --query 2>/dev/null | awk '/ connected/ {print $1; exit}' || true)"
+    xrandr --output "${out:-HDMI-1}" --rotate "${tf}" 2>/dev/null || true
+  fi
+}
+
+CURRENT_ROT="$(read_saved_rotation)"
+CURRENT_SCALE="$(read_saved_scale)"
+LAST_ROT_SIG="${CURRENT_ROT}|${CURRENT_SCALE}"
+apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}"
+
 LOCAL_SCREEN="http://127.0.0.1:${HTTP_PORT}/kiosk-screen.html"
 ACTIVE_KEY=""
 ACTIVE_IS_NATIVE="0"
@@ -267,10 +307,14 @@ start_image_bg() {
     CHROME_PID=$!
   elif [[ -n "${MPV_BIN}" ]]; then
     local vo_flag=""
-    [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
+    local rot_flag=""
+    if [[ "${DISPLAY_SERVER}" == "drm" ]]; then
+      vo_flag="--vo=drm"
+      rot_flag="--video-rotate=${CURRENT_ROT}"
+    fi
     local loop_flag="--loop-playlist=inf"
     [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
-    "${MPV_BIN}" ${vo_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+    "${MPV_BIN}" ${vo_flag} ${rot_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
       --cursor-autohide=always --image-display-duration="${delay}" ${loop_flag} "$@" &
     CHROME_PID=$!
   fi
@@ -280,13 +324,17 @@ start_mpv_bg() {
   local muted="$1"
   shift
   local vo_flag=""
-  [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
+  local rot_flag=""
+  if [[ "${DISPLAY_SERVER}" == "drm" ]]; then
+    vo_flag="--vo=drm"
+    rot_flag="--video-rotate=${CURRENT_ROT}"
+  fi
   local mpv_mute="--mute=yes"
   [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
   local loop_flag="--loop-playlist=inf"
   [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
   echo "[*] Reproduciendo en mpv nativo ($# archivo/s, 0 frames negros, bajo consumo RAM)"
-  "${MPV_BIN}" ${vo_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+  "${MPV_BIN}" ${vo_flag} ${rot_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
     --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
     ${loop_flag} --gapless-audio=yes \
     --keep-open=no --image-display-duration=12 "$@" &
@@ -310,6 +358,17 @@ while true; do
   P_URL="$(echo "${STATE_JSON}" | jq -r '.pairing_url // "http://192.168.42.1:8080"')"
   P_HOST="$(echo "${STATE_JSON}" | jq -r '.pairing_hostname // "pikiosk"')"
   P_AP="$(echo "${STATE_JSON}" | jq -r '.ap_ssid // ""')"
+  API_ROT="$(echo "${STATE_JSON}" | jq -r '.rotation // empty')"
+  API_SCALE="$(echo "${STATE_JSON}" | jq -r '.scale // empty')"
+  if [[ -n "${API_ROT}" ]]; then
+    CURRENT_ROT="${API_ROT}"
+    CURRENT_SCALE="${API_SCALE:-1.0}"
+    ROT_SIG="${CURRENT_ROT}|${CURRENT_SCALE}"
+    if [[ "${ROT_SIG}" != "${LAST_ROT_SIG}" ]]; then
+      LAST_ROT_SIG="${ROT_SIG}"
+      apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}"
+    fi
+  fi
 
   # Modo sin NEON (Raspberry Pi 1 / Zero W ARMv6) o DRM sin escritorio (Pi OS Lite): nunca abrir Chromium
   if [[ "${HAS_NEON}" == "false" || "${DISPLAY_SERVER}" == "drm" ]]; then
@@ -347,7 +406,7 @@ while true; do
             start_image_bg "${IMG_DELAY}" "${MEDIA_LIST[@]}"
           fi
         else
-          DESIRED_KEY="mpv_arm6|${MUTED}|${RELOAD_SEQ}|${LIST_SIG}"
+          DESIRED_KEY="mpv_arm6|${MUTED}|${CURRENT_ROT}|${RELOAD_SEQ}|${LIST_SIG}"
           if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
             stop_child
             ACTIVE_KEY="${DESIRED_KEY}"
@@ -364,7 +423,7 @@ while true; do
       LAST_PAIRING_SIG="${P_SIG}"
       render_pairing_card "${P_IP}" "${P_URL}" "${P_HOST}" "${P_AP}" "${ONLINE}"
     fi
-    DESIRED_KEY="qr_png|${P_SIG}"
+    DESIRED_KEY="qr_png|${CURRENT_ROT}|${P_SIG}"
     if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
       stop_child
       ACTIVE_KEY="${DESIRED_KEY}"

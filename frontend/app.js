@@ -4,6 +4,33 @@ let wifiNets = [];
 let selectedSsid = '';
 let showInlinePass = false;
 let probedEmbedMode = 'iframe';
+let displayFormLoaded = false;
+const ROT_LABELS = {
+  0: '0° (Horizontal)',
+  90: '90° (Vertical)',
+  180: '180° (Invertida)',
+  270: '270° (Vertical izq.)',
+};
+
+function syncDisplayUI(disp, forceForm = false) {
+  if (!disp) return;
+  const rot = Number(disp.rotation ?? 0);
+  const label = ROT_LABELS[rot] || (rot + '°');
+  if ($('#rotLabel')) $('#rotLabel').textContent = label;
+  if ($('#rotSysBadge')) $('#rotSysBadge').textContent = label;
+  document.querySelectorAll('[data-rot]').forEach((b) => {
+    b.classList.toggle('active', Number(b.dataset.rot) === rot);
+  });
+  if (forceForm || !displayFormLoaded) {
+    if ($('#dispRot')) $('#dispRot').value = String(rot);
+    if ($('#dispScale') && disp.scale != null) $('#dispScale').value = String(disp.scale);
+    if ($('#dispOn') && disp.display_on_time) $('#dispOn').value = disp.display_on_time;
+    if ($('#dispOff') && disp.display_off_time) $('#dispOff').value = disp.display_off_time;
+    if ($('#rebootDay') && disp.weekly_reboot_day != null) $('#rebootDay').value = String(disp.weekly_reboot_day);
+    if ($('#rebootTime') && disp.weekly_reboot_time) $('#rebootTime').value = disp.weekly_reboot_time;
+    displayFormLoaded = true;
+  }
+}
 
 async function apiFetch(url, opts = {}) {
   return fetch(url, opts);
@@ -48,6 +75,7 @@ async function refreshAll() {
     $('#healthBox').textContent =
       'CPU: ' + (h.cpu_temp_c ?? '—') + ' °C · RAM libre: ' + h.ram_available_mb + '/' + h.ram_total_mb +
       ' MB · SD libre: ' + h.disk_free_mb + ' MB · Throttle: ' + h.throttled;
+    syncDisplayUI(h.display, false);
   } catch {
     $('#connLabel').textContent = 'Sin API';
   }
@@ -356,6 +384,23 @@ $('#btnScreenshot').addEventListener('click', async () => {
   $('#screenMsg').textContent = 'Captura actualizada.';
 });
 
+document.querySelectorAll('[data-rot]').forEach((b) => b.addEventListener('click', async () => {
+  const rot = Number(b.dataset.rot);
+  if ($('#rotMsg')) $('#rotMsg').textContent = 'Aplicando y guardando orientación…';
+  try {
+    const r = await apiFetch('/api/system/display', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotation: rot }),
+    });
+    if (!r.ok) throw new Error('rot_failed');
+    const out = await r.json();
+    syncDisplayUI(out.display, true);
+    if ($('#rotMsg')) $('#rotMsg').textContent = 'Guardada en el dispositivo: ' + (ROT_LABELS[rot] || (rot + '°'));
+  } catch {
+    if ($('#rotMsg')) $('#rotMsg').textContent = 'No se pudo cambiar la orientación.';
+  }
+}));
+
 $('#displayForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const r = await apiFetch('/api/system/display', {
@@ -366,7 +411,13 @@ $('#displayForm').addEventListener('submit', async (e) => {
       weekly_reboot_day: Number($('#rebootDay').value), weekly_reboot_time: $('#rebootTime').value,
     }),
   });
-  $('#sysMsg').textContent = r.ok ? 'Ajustes de pantalla y reinicio guardados.' : 'No se pudieron guardar los ajustes.';
+  if (r.ok) {
+    const out = await r.json();
+    syncDisplayUI(out.display, true);
+    $('#sysMsg').textContent = 'Orientación y ajustes guardados en el dispositivo.';
+  } else {
+    $('#sysMsg').textContent = 'No se pudieron guardar los ajustes.';
+  }
 });
 $('#btnCecOn').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'on' }) }));
 $('#btnCecOff').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'off' }) }));

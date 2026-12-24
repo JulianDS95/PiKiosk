@@ -34,6 +34,9 @@ main { padding: 16px; max-width: 680px; margin: 0 auto; }
 .mode-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding-top: 6px; border-top: 1px solid #e2e6ec; }
 .btn-mode { background: #f8fafc; border: 1px solid #e2e6ec; border-radius: 6px; padding: 8px 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
 .btn-mode.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+.rot-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.btn-rot { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 6px; font-size: 13px; font-weight: 600; color: #0f172a; cursor: pointer; }
+.btn-rot.active { background: #0d6e52; color: #fff; border-color: #0d6e52; }
 .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 label { display: grid; gap: 4px; font-size: 12px; color: #334155; }
