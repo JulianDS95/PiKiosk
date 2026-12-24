@@ -233,26 +233,41 @@ read_saved_scale() {
   [[ -z "${s}" && -f "${CONFIG}" ]] && s="$(jq -r '.display.scale // empty' "${CONFIG}" 2>/dev/null || true)"
   echo "${s:-1.0}"
 }
+HW_ROTATED="false"
 apply_output_rotation() {
   local rot="$1"
   local scale="${2:-1.0}"
+  HW_ROTATED="false"
   if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="90"
     [[ "${rot}" == "180" ]] && tf="180"
     [[ "${rot}" == "270" ]] && tf="270"
-    local out
-    out="$(wlr-randr 2>/dev/null | awk '/^[^[:space:]]/ {print $1; exit}' || true)"
-    wlr-randr --output "${out:-HDMI-A-1}" --transform "${tf}" --scale "${scale}" 2>/dev/null || true
+    local raw out
+    raw="$(wlr-randr 2>/dev/null || true)"
+    out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; enabled=($0 ~ /enabled/ || $0 !~ /disabled/); if (enabled && name ~ /^HDMI/) {print name; exit}}')"
+    [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; if ($0 ~ /enabled/) {print name; exit}}')"
+    [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^HDMI/ {print $1; exit}')"
+    [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {print $1; exit}')"
+    if wlr-randr --output "${out:-HDMI-A-1}" --transform "${tf}" --scale "${scale}" >/dev/null 2>&1 \
+       || wlr-randr --output "${out:-HDMI-A-1}" --transform "${tf}" >/dev/null 2>&1; then
+      HW_ROTATED="true"
+    fi
   elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xrandr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="right"
     [[ "${rot}" == "180" ]] && tf="inverted"
     [[ "${rot}" == "270" ]] && tf="left"
-    local out
-    out="$(xrandr --query 2>/dev/null | awk '/ connected/ {print $1; exit}' || true)"
-    xrandr --output "${out:-HDMI-1}" --rotate "${tf}" 2>/dev/null || true
+    local raw out
+    raw="$(xrandr --query 2>/dev/null || true)"
+    out="$(echo "${raw}" | awk '/^HDMI.* connected/ {print $1; exit}')"
+    [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/ connected/ {print $1; exit}')"
+    if xrandr --output "${out:-HDMI-1}" --rotate "${tf}" >/dev/null 2>&1; then
+      HW_ROTATED="true"
+    fi
   fi
+  printf '{"rot":%s,"hw_rotated":%s}\n' "${rot}" "${HW_ROTATED}" > /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
+  chmod 644 /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
 }
 
 CURRENT_ROT="$(read_saved_rotation)"
@@ -298,7 +313,13 @@ render_info_card() {
 start_image_bg() {
   local delay="$1"
   shift
+  local use_feh=false
   if [[ -n "${FEH_BIN}" && "${DISPLAY_SERVER}" == "x11" ]]; then
+    if [[ "${CURRENT_ROT}" == "0" || "${HW_ROTATED}" == "true" ]]; then
+      use_feh=true
+    fi
+  fi
+  if [[ "${use_feh}" == "true" ]]; then
     if [[ "$#" -eq 1 ]]; then
       "${FEH_BIN}" --fullscreen --hide-pointer --auto-zoom --borderless --no-menus --reload 3 "$@" &
     else
@@ -308,8 +329,8 @@ start_image_bg() {
   elif [[ -n "${MPV_BIN}" ]]; then
     local vo_flag=""
     local rot_flag=""
-    if [[ "${DISPLAY_SERVER}" == "drm" ]]; then
-      vo_flag="--vo=drm"
+    [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
+    if [[ "${HW_ROTATED}" != "true" && "${CURRENT_ROT}" != "0" ]]; then
       rot_flag="--video-rotate=${CURRENT_ROT}"
     fi
     local loop_flag="--loop-playlist=inf"
@@ -325,15 +346,15 @@ start_mpv_bg() {
   shift
   local vo_flag=""
   local rot_flag=""
-  if [[ "${DISPLAY_SERVER}" == "drm" ]]; then
-    vo_flag="--vo=drm"
+  [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
+  if [[ "${HW_ROTATED}" != "true" && "${CURRENT_ROT}" != "0" ]]; then
     rot_flag="--video-rotate=${CURRENT_ROT}"
   fi
   local mpv_mute="--mute=yes"
   [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
   local loop_flag="--loop-playlist=inf"
   [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
-  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, 0 frames negros, bajo consumo RAM)"
+  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED})"
   "${MPV_BIN}" ${vo_flag} ${rot_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
     --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
     ${loop_flag} --gapless-audio=yes \
@@ -398,7 +419,7 @@ while true; do
       mapfile -t MEDIA_LIST < <(echo "${STATE_JSON}" | jq -r '.media_paths[]?' | while IFS= read -r p; do [[ -f "$p" ]] && echo "$p"; done)
       if [[ "${#MEDIA_LIST[@]}" -gt 0 ]]; then
         LIST_SIG="$(printf '%s|' "${MEDIA_LIST[@]}")"
-        if [[ "${ALL_LOCAL_IMAGES}" == "true" && -n "${FEH_BIN}" ]]; then
+        if [[ "${ALL_LOCAL_IMAGES}" == "true" && -n "${FEH_BIN}" && ( "${CURRENT_ROT}" == "0" || "${HW_ROTATED}" == "true" ) ]]; then
           DESIRED_KEY="feh|${IMG_DELAY}|${RELOAD_SEQ}|${LIST_SIG}"
           if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
             stop_child
@@ -406,7 +427,7 @@ while true; do
             start_image_bg "${IMG_DELAY}" "${MEDIA_LIST[@]}"
           fi
         else
-          DESIRED_KEY="mpv_arm6|${MUTED}|${CURRENT_ROT}|${RELOAD_SEQ}|${LIST_SIG}"
+          DESIRED_KEY="mpv_arm6|${MUTED}|${CURRENT_ROT}|${HW_ROTATED}|${RELOAD_SEQ}|${LIST_SIG}"
           if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
             stop_child
             ACTIVE_KEY="${DESIRED_KEY}"
@@ -423,7 +444,7 @@ while true; do
       LAST_PAIRING_SIG="${P_SIG}"
       render_pairing_card "${P_IP}" "${P_URL}" "${P_HOST}" "${P_AP}" "${ONLINE}"
     fi
-    DESIRED_KEY="qr_png|${CURRENT_ROT}|${P_SIG}"
+    DESIRED_KEY="qr_png|${CURRENT_ROT}|${HW_ROTATED}|${P_SIG}"
     if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
       stop_child
       ACTIVE_KEY="${DESIRED_KEY}"
@@ -439,7 +460,7 @@ while true; do
     mapfile -t VIDEO_LIST < <(echo "${STATE_JSON}" | jq -r '.playlist_paths[]?' | while IFS= read -r p; do [[ -f "$p" ]] && echo "$p"; done)
     if [[ "${#VIDEO_LIST[@]}" -gt 0 ]]; then
       LIST_SIG="$(printf '%s|' "${VIDEO_LIST[@]}")"
-      DESIRED_KEY="mpv|${MUTED}|${RELOAD_SEQ}|${LIST_SIG}"
+      DESIRED_KEY="mpv|${MUTED}|${CURRENT_ROT}|${HW_ROTATED}|${RELOAD_SEQ}|${LIST_SIG}"
       if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
         stop_child
         ACTIVE_KEY="${DESIRED_KEY}"

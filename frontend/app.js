@@ -386,7 +386,7 @@ $('#btnScreenshot').addEventListener('click', async () => {
 
 document.querySelectorAll('[data-rot]').forEach((b) => b.addEventListener('click', async () => {
   const rot = Number(b.dataset.rot);
-  if ($('#rotMsg')) $('#rotMsg').textContent = 'Aplicando y guardando orientación…';
+  if ($('#rotMsg')) $('#rotMsg').textContent = 'Aplicando ' + rot + '° y guardando…';
   try {
     const r = await apiFetch('/api/system/display', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -395,7 +395,12 @@ document.querySelectorAll('[data-rot]').forEach((b) => b.addEventListener('click
     if (!r.ok) throw new Error('rot_failed');
     const out = await r.json();
     syncDisplayUI(out.display, true);
-    if ($('#rotMsg')) $('#rotMsg').textContent = 'Guardada en el dispositivo: ' + (ROT_LABELS[rot] || (rot + '°'));
+    const d = out.display || {};
+    const rr = out.rotate_result || {};
+    const modeInfo = d.hw_rotated
+      ? ((rr.output || d.rotation_output || 'HDMI') + ' · ' + (rr.method || d.rotation_method || 'compositor'))
+      : 'Rotación en reproductor (CSS/mpv)';
+    if ($('#rotMsg')) $('#rotMsg').textContent = 'Guardada: ' + (ROT_LABELS[rot] || (rot + '°')) + ' · ' + modeInfo;
   } catch {
     if ($('#rotMsg')) $('#rotMsg').textContent = 'No se pudo cambiar la orientación.';
   }
@@ -414,7 +419,9 @@ $('#displayForm').addEventListener('submit', async (e) => {
   if (r.ok) {
     const out = await r.json();
     syncDisplayUI(out.display, true);
-    $('#sysMsg').textContent = 'Orientación y ajustes guardados en el dispositivo.';
+    const d = out.display || {};
+    const info = d.hw_rotated ? (d.rotation_output || 'HDMI') + ' (' + (d.rotation_method || 'hw') + ')' : 'reproductor CSS/mpv';
+    $('#sysMsg').textContent = 'Orientación (' + (d.rotation ?? 0) + '° · ' + info + ') y ajustes guardados.';
   } else {
     $('#sysMsg').textContent = 'No se pudieron guardar los ajustes.';
   }

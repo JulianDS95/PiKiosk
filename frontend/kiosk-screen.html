@@ -4,16 +4,19 @@
   <meta charset="utf-8" />
   <title>PiKiosk Display</title>
   <style>
-    *,html,body,#stage,#overlay,#holdCanvas,.layer{cursor:url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=') 0 0,none !important;}
+    *,html,body,#rotRoot,#stage,#overlay,#holdCanvas,.layer{cursor:url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=') 0 0,none !important;}
     html,body{margin:0;width:100vw;height:100vh;overflow:hidden;background:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;}
-    #stage{position:fixed;inset:0;background:#0f172a;}
-    #holdCanvas{position:fixed;inset:0;width:100vw;height:100vh;z-index:10;display:none;pointer-events:none;background:#0f172a;}
-    .layer{position:fixed;inset:0;width:100%;height:100%;opacity:0;transition:opacity .45s ease;border:0;object-fit:contain;background:#0f172a;will-change:opacity;transform:translateZ(0);}
+    #rotRoot{position:fixed;left:50%;top:50%;width:100vw;height:100vh;transform:translate(-50%,-50%);transform-origin:center center;overflow:hidden;background:#0f172a;}
+    #stage{position:absolute;inset:0;background:#0f172a;}
+    #holdCanvas{position:absolute;inset:0;width:100%;height:100%;z-index:10;display:none;pointer-events:none;background:#0f172a;}
+    .layer{position:absolute;inset:0;width:100%;height:100%;opacity:0;transition:opacity .45s ease;border:0;object-fit:contain;background:#0f172a;will-change:opacity;transform:translateZ(0);}
     .layer.visible{opacity:1;}
     .layer.video-layer{background:transparent;transition:none;opacity:1;}
     .audio-card{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;background:#0f172a;color:#f8fafc;}
-    #overlay{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:4vw;background:#0f172a;z-index:20;}
+    #overlay{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:4vw;background:#0f172a;z-index:20;box-sizing:border-box;}
     .pair-card{background:#fff;color:#0f172a;border-radius:18px;padding:40px 48px;display:flex;align-items:center;gap:44px;max-width:960px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.45);}
+    #rotRoot.vertical .pair-card{flex-direction:column;text-align:center;padding:32px;gap:24px;max-width:90%;}
+    #rotRoot.vertical .pair-info{align-items:center;}
     .qr-box{width:280px;height:280px;flex-shrink:0;background:#fff;border:2px solid #e2e8f0;border-radius:12px;display:flex;align-items:center;justify-content:center;padding:10px;}
     .qr-box img{width:100%;height:100%;object-fit:contain;display:block;}
     .pair-info{display:flex;flex-direction:column;gap:10px;min-width:0;}
@@ -28,14 +31,44 @@
   </style>
 </head>
 <body>
-  <div id="stage"></div>
-  <canvas id="holdCanvas"></canvas>
-  <div id="overlay"></div>
+  <div id="rotRoot">
+    <div id="stage"></div>
+    <canvas id="holdCanvas"></canvas>
+    <div id="overlay"></div>
+  </div>
   <script>
+    const rotRoot = document.getElementById('rotRoot');
     const stage = document.getElementById('stage');
     const holdCanvas = document.getElementById('holdCanvas');
     const holdCtx = holdCanvas.getContext('2d', { alpha: false });
     const overlay = document.getElementById('overlay');
+    let lastRotCssKey = '';
+
+    function applyScreenRotation(disp) {
+      if (!disp) return;
+      const rot = Number(disp.rotation || 0);
+      const hw = !!disp.hw_rotated;
+      const effRot = hw ? 0 : rot;
+      const key = effRot + '|' + (hw ? 1 : 0);
+      if (key === lastRotCssKey) return;
+      lastRotCssKey = key;
+      if (effRot === 90 || effRot === 270) {
+        rotRoot.style.width = '100vh';
+        rotRoot.style.height = '100vw';
+        rotRoot.style.transform = 'translate(-50%,-50%) rotate(' + effRot + 'deg)';
+        rotRoot.classList.add('vertical');
+      } else if (effRot === 180) {
+        rotRoot.style.width = '100vw';
+        rotRoot.style.height = '100vh';
+        rotRoot.style.transform = 'translate(-50%,-50%) rotate(180deg)';
+        rotRoot.classList.remove('vertical');
+      } else {
+        rotRoot.style.width = '100vw';
+        rotRoot.style.height = '100vh';
+        rotRoot.style.transform = 'translate(-50%,-50%)';
+        rotRoot.classList.toggle('vertical', window.innerHeight > window.innerWidth);
+      }
+    }
     let activeKey = '';
     let activeType = '';
     let activeUrl = '';
@@ -80,8 +113,8 @@
     function captureHoldFrame(v) {
       if (!v || v.tagName !== 'VIDEO' || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
       try {
-        const vw = window.innerWidth;
-        const vh = window.innerHeight;
+        const vw = rotRoot.clientWidth || window.innerWidth;
+        const vh = rotRoot.clientHeight || window.innerHeight;
         if (holdCanvas.width !== vw || holdCanvas.height !== vh) {
           holdCanvas.width = vw;
           holdCanvas.height = vh;
@@ -380,6 +413,7 @@
         const res = await fetch('/api/player/current' + (advance ? '?advance=true' : ''));
         if (!res.ok) return;
         const d = await res.json();
+        applyScreenRotation(d.display);
         const c = d.control || {};
 
         if (d.pairing_required || !d.item) {

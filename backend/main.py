@@ -101,12 +101,34 @@ PAIRING_STATE = {
 DISPLAY_SETTINGS = read_json_safe(DISPLAY_STATE_PATH, {
     "rotation": cfg.get("display", {}).get("rotation", 0),
     "scale": cfg.get("display", {}).get("scale", 1.0),
+    "hw_rotated": False,
+    "rotation_method": "pending",
+    "rotation_output": "",
+    "rotation_detail": "",
     "cec_enabled": cfg.get("display", {}).get("cec_enabled", True),
     "display_on_time": cfg.get("display", {}).get("on_time", "07:00"),
     "display_off_time": cfg.get("display", {}).get("off_time", "22:00"),
     "weekly_reboot_day": cfg.get("maintenance", {}).get("weekly_reboot_day", 0),
     "weekly_reboot_time": cfg.get("maintenance", {}).get("weekly_reboot_time", "03:30"),
 })
+
+
+def _display_public() -> dict:
+    rot = int(DISPLAY_SETTINGS.get("rotation", 0))
+    hw = bool(DISPLAY_SETTINGS.get("hw_rotated", False))
+    try:
+        live = json.loads(Path("/dev/shm/rpi-kiosk-hw-rot-state").read_text(encoding="utf-8"))
+        if int(live.get("rot", -1)) == rot:
+            hw = bool(live.get("hw_rotated", hw))
+    except Exception:
+        pass
+    return {
+        "rotation": rot,
+        "scale": float(DISPLAY_SETTINGS.get("scale", 1.0)),
+        "hw_rotated": hw,
+        "rotation_method": str(DISPLAY_SETTINGS.get("rotation_method", "")),
+        "rotation_output": str(DISPLAY_SETTINGS.get("rotation_output", "")),
+    }
 WIDGET_STATE = read_json_safe(WIDGETS_PATH, {
     "notice_title": "Aviso importante",
     "notice_body": "Bienvenido. Configura este mensaje desde el portal local.",
@@ -530,6 +552,7 @@ def player_state():
         "ap_ssid": pairing.get("ap_ssid", ""),
         "rotation": int(DISPLAY_SETTINGS.get("rotation", 0)),
         "scale": float(DISPLAY_SETTINGS.get("scale", 1.0)),
+        "hw_rotated": bool(DISPLAY_SETTINGS.get("hw_rotated", False)),
     }
 
 
@@ -662,6 +685,7 @@ def player_current(advance: bool = False):
             "next_item": None,
             "playlist_length": 0,
             "control": PLAYER_STATE,
+            "display": _display_public(),
         }
 
     if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
@@ -685,6 +709,7 @@ def player_current(advance: bool = False):
             },
             "next_item": None,
             "local_path": "",
+            "display": _display_public(),
         }
 
     wifi = _get_wifi_status_fast()
@@ -705,6 +730,7 @@ def player_current(advance: bool = False):
             "next_item": None,
             "playlist_length": 0,
             "control": PLAYER_STATE,
+            "display": _display_public(),
         }
 
     if advance and not PLAYER_STATE.get("paused", False) and len(playlist) > 1:
@@ -721,6 +747,7 @@ def player_current(advance: bool = False):
         "playlist_length": len(playlist),
         "index": idx,
         "control": PLAYER_STATE,
+        "display": _display_public(),
         "item": item,
         "next_item": playlist[nxt] if len(playlist) > 1 else None,
         "local_path": item.get("local_path", ""),
@@ -845,8 +872,38 @@ def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_au
 
     rot_val = int(DISPLAY_SETTINGS.get("rotation", 0))
     scale_val = float(DISPLAY_SETTINGS.get("scale", 1.0))
+    rot_res: dict = {}
     if rotate_changed:
-        subprocess.run(["sudo", "-n", DISPLAY_SCRIPT, "rotate", str(rot_val), str(scale_val)], check=False)
+        try:
+            proc = subprocess.run(
+                ["sudo", "-n", DISPLAY_SCRIPT, "rotate", str(rot_val), str(scale_val)],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            raw_out = (proc.stdout or "").strip()
+            if raw_out:
+                rot_res = json.loads(raw_out.splitlines()[-1])
+            else:
+                rot_res = {
+                    "ok": True,
+                    "hw_rotated": False,
+                    "method": "software_fallback",
+                    "output": "",
+                    "detail": (proc.stderr or "Sin salida de display-control.sh").strip()[:200],
+                }
+        except Exception as exc:
+            rot_res = {
+                "ok": True,
+                "hw_rotated": False,
+                "method": "software_fallback",
+                "output": "",
+                "detail": f"Fallback software activado ({exc})",
+            }
+        DISPLAY_SETTINGS["hw_rotated"] = bool(rot_res.get("hw_rotated", False))
+        DISPLAY_SETTINGS["rotation_method"] = str(rot_res.get("method", "software_fallback"))
+        DISPLAY_SETTINGS["rotation_output"] = str(rot_res.get("output", ""))
+        DISPLAY_SETTINGS["rotation_detail"] = str(rot_res.get("detail", ""))
+        write_json_atomic(DISPLAY_STATE_PATH, DISPLAY_SETTINGS, backup=False)
+
     if body.power_action in {"on", "off"}:
         subprocess.run(["sudo", "-n", DISPLAY_SCRIPT, f"power-{body.power_action}"], check=False)
     if reboot_changed:
@@ -858,8 +915,11 @@ def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_au
             ],
             check=False,
         )
-    logger.log("INFO", "display", f"Ajustes pantalla guardados: rotación={rot_val}°, escala={scale_val}")
-    return {"ok": True, "display": DISPLAY_SETTINGS}
+    logger.log(
+        "INFO", "display",
+        f"Orientación={rot_val}° escala={scale_val} método={DISPLAY_SETTINGS.get('rotation_method')} hw={DISPLAY_SETTINGS.get('hw_rotated')}",
+    )
+    return {"ok": True, "display": DISPLAY_SETTINGS, "rotate_result": rot_res}
 
 
 @app.get("/api/screen/screenshot")

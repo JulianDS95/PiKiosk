@@ -63,11 +63,25 @@ run_in_x11() {
 }
 
 detect_wayland_output() {
-  run_in_wayland wlr-randr 2>/dev/null | awk '/^[^[:space:]]/ {print $1; exit}' || echo "HDMI-A-1"
+  local raw
+  raw="$(run_in_wayland wlr-randr 2>/dev/null || true)"
+  [[ -z "${raw}" ]] && { echo ""; return 0; }
+  local out
+  out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; enabled=($0 ~ /enabled/ || $0 !~ /disabled/); if (enabled && name ~ /^HDMI/) {print name; exit}}')"
+  [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; if ($0 ~ /enabled/) {print name; exit}}')"
+  [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^HDMI/ {print $1; exit}')"
+  [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {print $1; exit}')"
+  echo "${out}"
 }
 
 detect_x11_output() {
-  run_in_x11 xrandr --query 2>/dev/null | awk '/ connected/ {print $1; exit}' || echo "HDMI-1"
+  local raw
+  raw="$(run_in_x11 xrandr --query 2>/dev/null || true)"
+  [[ -z "${raw}" ]] && { echo ""; return 0; }
+  local out
+  out="$(echo "${raw}" | awk '/^HDMI.* connected/ {print $1; exit}')"
+  [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/ connected/ {print $1; exit}')"
+  echo "${out}"
 }
 
 persist_display_config() {
@@ -84,31 +98,78 @@ persist_display_config() {
   fi
 }
 
+emit_rotate_json() {
+  local ok="$1" rot="$2" scale="$3" hw="$4" method="$5" out="$6" detail="$7"
+  if command -v jq >/dev/null 2>&1; then
+    jq -n \
+      --argjson ok "${ok}" \
+      --argjson rotation "${rot}" \
+      --argjson scale "${scale}" \
+      --arg display_server "${DISPLAY_SERVER}" \
+      --arg output "${out}" \
+      --argjson hw_rotated "${hw}" \
+      --arg method "${method}" \
+      --arg detail "${detail}" \
+      '{ok:$ok,rotation:$rotation,scale:$scale,display_server:$display_server,output:$output,hw_rotated:$hw_rotated,method:$method,detail:$detail}'
+  else
+    printf '{"ok":%s,"rotation":%s,"scale":%s,"display_server":"%s","output":"%s","hw_rotated":%s,"method":"%s","detail":"%s"}\n' \
+      "${ok}" "${rot}" "${scale}" "${DISPLAY_SERVER}" "${out}" "${hw}" "${method}" "${detail}"
+  fi
+}
+
 detect_desktop_env
 
 apply_rotation() {
   local rot="$1"
   local scale="${2:-1.0}"
   persist_display_config "${rot}" "${scale}"
+
+  local hw_ok=false
+  local method="software_fallback"
+  local out=""
+  local detail=""
+  local err=""
+
   if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="90"
     [[ "${rot}" == "180" ]] && tf="180"
     [[ "${rot}" == "270" ]] && tf="270"
-    local out
     out="$(detect_wayland_output)"
     [[ -z "${out}" ]] && out="HDMI-A-1"
-    run_in_wayland wlr-randr --output "${out}" --transform "${tf}" --scale "${scale}" 2>/dev/null || true
+    if err="$(run_in_wayland wlr-randr --output "${out}" --transform "${tf}" --scale "${scale}" 2>&1)"; then
+      hw_ok=true
+      method="wlr-randr"
+      detail="Rotado via wlr-randr en ${out}"
+    elif err="$(run_in_wayland wlr-randr --output "${out}" --transform "${tf}" 2>&1)"; then
+      hw_ok=true
+      method="wlr-randr"
+      detail="Rotado via wlr-randr en ${out}"
+    else
+      detail="wlr-randr falló en ${out}: ${err:-error desconocido}. Usando rotación en reproductor."
+    fi
   elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xrandr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="right"
     [[ "${rot}" == "180" ]] && tf="inverted"
     [[ "${rot}" == "270" ]] && tf="left"
-    local out
     out="$(detect_x11_output)"
     [[ -z "${out}" ]] && out="HDMI-1"
-    run_in_x11 xrandr --output "${out}" --rotate "${tf}" 2>/dev/null || true
+    if err="$(run_in_x11 xrandr --output "${out}" --rotate "${tf}" 2>&1)"; then
+      hw_ok=true
+      method="xrandr"
+      detail="Rotado via xrandr en ${out}"
+    else
+      detail="xrandr falló en ${out}: ${err:-error desconocido}. Usando rotación en reproductor."
+    fi
+  elif [[ "${DISPLAY_SERVER}" == "drm" ]]; then
+    method="mpv_drm"
+    detail="Salida DRM directa: se aplicará en mpv (--video-rotate=${rot})."
+  else
+    detail="Sin herramienta de compositor (${DISPLAY_SERVER}); usando rotación automática en reproductor (CSS/mpv)."
   fi
+
+  emit_rotate_json true "${rot}" "${scale}" "${hw_ok}" "${method}" "${out}" "${detail}"
 }
 
 power_on() {
