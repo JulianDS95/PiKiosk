@@ -3,8 +3,16 @@
 # Soporta X11, Wayland/labwc, auto-arranque seguro al encender y cambio en vivo a URLs web nativas.
 set -euo pipefail
 
+USER_UID="$(id -u)"
+USER_HOME="${HOME:-/home/$(id -un)}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${USER_UID}}"
+if [[ -d "${XDG_RUNTIME_DIR}" && -w "${XDG_RUNTIME_DIR}" ]]; then
+  LOCK_FILE="${XDG_RUNTIME_DIR}/rpi-kiosk-launcher.lock"
+else
+  LOCK_FILE="/tmp/rpi-kiosk-launcher-${USER_UID}.lock"
+fi
+
 # Evitar instancias duplicadas si arrancan systemd y autostart de escritorio a la vez
-LOCK_FILE="/tmp/rpi-kiosk-launcher.lock"
 exec 9>"${LOCK_FILE}"
 if ! flock -n 9; then
   echo "[*] Ya existe una instancia activa de kiosk-launcher.sh; saliendo."
@@ -42,16 +50,24 @@ if [[ "${HAS_NEON}" == "false" ]]; then
   echo "[*] Hardware sin NEON (ej. Raspberry Pi 1 / Zero W ARMv6): usando modo liviano mpv/feh sin Chromium."
 fi
 
-USER_UID="$(id -u)"
-USER_HOME="${HOME:-/home/$(id -un)}"
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${USER_UID}}"
-
 TMP_PROFILE="/dev/shm/rpi-kiosk-chromium-${USER_UID}"
 mkdir -p "${TMP_PROFILE}"
 
+has_desktop_manager() {
+  systemctl is-active --quiet display-manager.service 2>/dev/null && return 0
+  systemctl is-enabled --quiet display-manager.service 2>/dev/null && return 0
+  systemctl is-active --quiet lightdm.service 2>/dev/null && return 0
+  systemctl is-enabled --quiet lightdm.service 2>/dev/null && return 0
+  return 1
+}
+
 detect_and_wait_display() {
+  local max_wait=90
+  if ! has_desktop_manager; then
+    max_wait=12
+  fi
   local waited=0
-  while [[ "${waited}" -lt 45 ]]; do
+  while [[ "${waited}" -lt "${max_wait}" ]]; do
     # 1. Detectar socket Wayland activo (labwc / wayfire)
     if [[ "${DISPLAY_OVERRIDE}" != "x11" && -d "${XDG_RUNTIME_DIR}" ]]; then
       local wl_sock
@@ -64,9 +80,12 @@ detect_and_wait_display() {
       fi
     fi
 
-    # 2. Detectar socket X11 activo (:0 o DISPLAY heredado)
-    if [[ -S /tmp/.X11-unix/X0 ]]; then
-      export DISPLAY="${DISPLAY:-:0}"
+    # 2. Detectar cualquier socket X11 activo (:0, :1, etc.)
+    local x_sock
+    x_sock="$(find /tmp/.X11-unix -maxdepth 1 -type s -name 'X*' 2>/dev/null | sort | head -n1 || true)"
+    if [[ -n "${x_sock}" ]]; then
+      local x_num="${x_sock##*/X}"
+      export DISPLAY=":${x_num}"
       [[ -f "${USER_HOME}/.Xauthority" ]] && export XAUTHORITY="${USER_HOME}/.Xauthority"
       DISPLAY_SERVER="x11"
       echo "[*] X11 detectado: DISPLAY=${DISPLAY}"
@@ -76,7 +95,15 @@ detect_and_wait_display() {
     sleep 1
     waited=$((waited + 1))
   done
-  echo "[!] No se detectó sesión gráfica tras 45s; intentando fallback." >&2
+
+  # 3. Fallback directo DRM (Raspberry Pi OS Lite sin escritorio)
+  if ls /dev/dri/card* >/dev/null 2>&1 || [[ -e /dev/fb0 ]]; then
+    DISPLAY_SERVER="drm"
+    echo "[*] Sin escritorio X11/Wayland; usando salida directa DRM/framebuffer."
+    return 0
+  fi
+
+  echo "[!] No se detectó sesión gráfica ni salida DRM tras ${max_wait}s." >&2
   return 1
 }
 
@@ -198,8 +225,10 @@ ACTIVE_KEY=""
 ACTIVE_IS_NATIVE="0"
 LAST_ONLINE="unknown"
 MPV_BIN="$(command -v mpv || true)"
-PAIRING_PNG="/var/lib/rpi-kiosk/tmp/pairing_qr.png"
-INFO_PNG="/var/lib/rpi-kiosk/tmp/info_card.png"
+RUNTIME_TMP="/dev/shm"
+[[ -d "${XDG_RUNTIME_DIR}" && -w "${XDG_RUNTIME_DIR}" ]] && RUNTIME_TMP="${XDG_RUNTIME_DIR}"
+PAIRING_PNG="${RUNTIME_TMP}/rpi-kiosk-pairing-${USER_UID}.png"
+INFO_PNG="${RUNTIME_TMP}/rpi-kiosk-info-${USER_UID}.png"
 LAST_PAIRING_SIG=""
 
 pick_python_with_pil() {
@@ -237,9 +266,11 @@ start_image_bg() {
     fi
     CHROME_PID=$!
   elif [[ -n "${MPV_BIN}" ]]; then
+    local vo_flag=""
+    [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
     local loop_flag="--loop-playlist=inf"
     [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
-    "${MPV_BIN}" --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+    "${MPV_BIN}" ${vo_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
       --cursor-autohide=always --image-display-duration="${delay}" ${loop_flag} "$@" &
     CHROME_PID=$!
   fi
@@ -248,12 +279,14 @@ start_image_bg() {
 start_mpv_bg() {
   local muted="$1"
   shift
+  local vo_flag=""
+  [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
   local mpv_mute="--mute=yes"
   [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
   local loop_flag="--loop-playlist=inf"
   [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
   echo "[*] Reproduciendo en mpv nativo ($# archivo/s, 0 frames negros, bajo consumo RAM)"
-  "${MPV_BIN}" --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+  "${MPV_BIN}" ${vo_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
     --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
     ${loop_flag} --gapless-audio=yes \
     --keep-open=no --image-display-duration=12 "$@" &
@@ -278,8 +311,8 @@ while true; do
   P_HOST="$(echo "${STATE_JSON}" | jq -r '.pairing_hostname // "pikiosk"')"
   P_AP="$(echo "${STATE_JSON}" | jq -r '.ap_ssid // ""')"
 
-  # Modo sin NEON (Raspberry Pi 1 Model B+ Rev 1.2 / Pi Zero W ARMv6): nunca abrir Chromium
-  if [[ "${HAS_NEON}" == "false" ]]; then
+  # Modo sin NEON (Raspberry Pi 1 / Zero W ARMv6) o DRM sin escritorio (Pi OS Lite): nunca abrir Chromium
+  if [[ "${HAS_NEON}" == "false" || "${DISPLAY_SERVER}" == "drm" ]]; then
     if [[ "${MODE}" == "url" && -n "${MANUAL_URL}" && "${PAIRING_REQ}" != "true" ]]; then
       if [[ -n "${NETSURF_BIN}" ]]; then
         DESIRED_KEY="netsurf|${MANUAL_URL}|${RELOAD_SEQ}"

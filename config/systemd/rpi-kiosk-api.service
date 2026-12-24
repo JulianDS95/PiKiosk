@@ -1,7 +1,7 @@
 [Unit]
 Description=rpi-kiosk API Backend, Cache Engine & Scheduler
-After=network-online.target NetworkManager.service
-Wants=network-online.target
+After=local-fs.target network.target NetworkManager.service
+Wants=network.target
 
 [Service]
 Type=simple

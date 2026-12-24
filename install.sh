@@ -25,8 +25,9 @@ if [[ ${UNINSTALL} -eq 1 ]]; then
   systemctl disable --now rpi-kiosk-display.service rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer 2>/dev/null || true
   rm -f /etc/systemd/system/rpi-kiosk-*.service /etc/systemd/system/rpi-kiosk-*.timer
   rm -f /etc/sysctl.d/99-rpi-kiosk.conf /etc/systemd/journald.conf.d/rpi-kiosk.conf /etc/sudoers.d/rpi-kiosk /etc/cron.d/rpi-kiosk-reboot
+  rm -f /etc/lightdm/lightdm.conf.d/99-pikiosk-autologin.conf
   rm -f /home/*/.config/autostart/rpi-kiosk.desktop
-  sed -i '/rpi-kiosk\/scripts\/kiosk-launcher\.sh/d' /home/*/.config/labwc/autostart 2>/dev/null || true
+  sed -i '/rpi-kiosk\/scripts\/kiosk-launcher\.sh/d' /home/*/.config/labwc/autostart /home/*/.config/lxsession/LXDE-pi/autostart 2>/dev/null || true
   systemctl daemon-reload
   echo "[*] Servicios y autoarranque removidos."
   exit 0
@@ -49,11 +50,12 @@ if [[ "${HAS_NEON}" == "true" ]]; then
   BROWSER_PKGS=("${CHROME_PKG}" ffmpeg)
 else
   echo "[*] Detectado hardware sin NEON (${ARCH_NOW}): omitiendo Chromium y usando mpv/feh/QR PNG."
-  BROWSER_PKGS=(feh python3-pil python3-qrcode fonts-dejavu-core netsurf-gtk)
+  BROWSER_PKGS=(feh netsurf-gtk)
 fi
 
 apt-get install -y --no-install-recommends \
   python3 python3-venv python3-pip python3-pam libpam0g git \
+  python3-pil python3-qrcode fonts-dejavu-core \
   mpv "${BROWSER_PKGS[@]}" \
   network-manager hostapd dnsmasq avahi-daemon \
   curl jq iproute2 iputils-ping ca-certificates unzip openssl \
@@ -111,7 +113,8 @@ elif [[ -f /etc/lightdm/lightdm.conf ]]; then
 fi
 RUN_UID="$(id -u "${RUN_USER}")"
 RUN_HOME="$(eval echo "~${RUN_USER}")"
-usermod -aG video,audio,render,input,gpio,netdev "${RUN_USER}" 2>/dev/null || true
+usermod -aG video,audio,render,input,gpio,netdev,kiosk "${RUN_USER}" 2>/dev/null || true
+loginctl enable-linger "${RUN_USER}" 2>/dev/null || true
 
 # Permisos sudo estrictos para autenticación PAM, Wi-Fi, pantalla/CEC, captura, OTA y reinicio
 cat >/etc/sudoers.d/rpi-kiosk <<EOF
@@ -139,11 +142,24 @@ DESIRED_HOST=$(jq -r '.hostname // "rpi-kiosk"' "${ETC_DIR}/kiosk.json")
 hostnamectl set-hostname "${DESIRED_HOST}" 2>/dev/null || true
 systemctl enable --now avahi-daemon 2>/dev/null || true
 
-# Auto-login al encender: LightDM en Pi OS Desktop o getty@tty1 en Pi OS Lite
+# Auto-arranque y auto-login al encender: LightDM en Pi OS Desktop o getty@tty1/DRM en Pi OS Lite
+BOOT_MODE="lite-drm"
+if command -v raspi-config >/dev/null 2>&1; then
+  raspi-config nonint do_blanking 1 2>/dev/null || true
+fi
 if systemctl list-unit-files lightdm.service >/dev/null 2>&1; then
+  BOOT_MODE="desktop-autologin"
+  systemctl set-default graphical.target 2>/dev/null || true
+  systemctl enable lightdm.service 2>/dev/null || true
   if command -v raspi-config >/dev/null 2>&1; then
     raspi-config nonint do_boot_behaviour B4 2>/dev/null || true
   fi
+  mkdir -p /etc/lightdm/lightdm.conf.d
+  cat >/etc/lightdm/lightdm.conf.d/99-pikiosk-autologin.conf <<EOF
+[Seat:*]
+autologin-user=${RUN_USER}
+autologin-user-timeout=0
+EOF
   if [[ -f /etc/lightdm/lightdm.conf ]]; then
     sed -i "s/^#*autologin-user=.*/autologin-user=${RUN_USER}/" /etc/lightdm/lightdm.conf 2>/dev/null || true
   fi
@@ -270,6 +286,22 @@ touch "${LABWC_AUTO}"
 if ! grep -q '/opt/rpi-kiosk/scripts/kiosk-launcher.sh' "${LABWC_AUTO}"; then
   echo '/opt/rpi-kiosk/scripts/kiosk-launcher.sh &' >> "${LABWC_AUTO}"
 fi
+
+# Soporte adicional para escritorio X11 clásico (LXDE-pi / openbox en Bullseye/Bookworm)
+LXDE_AUTO_DIR="${RUN_HOME}/.config/lxsession/LXDE-pi"
+if [[ -d "${LXDE_AUTO_DIR}" || -d /etc/xdg/lxsession/LXDE-pi ]]; then
+  mkdir -p "${LXDE_AUTO_DIR}"
+  LXDE_AUTO="${LXDE_AUTO_DIR}/autostart"
+  if [[ ! -f "${LXDE_AUTO}" && -f /etc/xdg/lxsession/LXDE-pi/autostart ]]; then
+    cp /etc/xdg/lxsession/LXDE-pi/autostart "${LXDE_AUTO}"
+  fi
+  touch "${LXDE_AUTO}"
+  if ! grep -q '/opt/rpi-kiosk/scripts/kiosk-launcher.sh' "${LXDE_AUTO}"; then
+    echo '@/opt/rpi-kiosk/scripts/kiosk-launcher.sh' >> "${LXDE_AUTO}"
+  fi
+  chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.config/lxsession"
+fi
+
 chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.icons" "${RUN_HOME}/.config/gtk-3.0" "${RUN_HOME}/.config/autostart" "${RUN_HOME}/.config/labwc"
 
 chown -R "${KIOSK_USER}:${KIOSK_USER}" "${APP_DIR}" "${DATA_DIR}"
@@ -289,4 +321,4 @@ systemctl daemon-reload
 systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
 systemctl restart rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
 
-echo "[OK] PiKiosk instalado (pantalla en usuario: ${RUN_USER}, auto-update GitHub cada 2 min). Portal: http://${DESIRED_HOST}.local:8080"
+echo "[OK] PiKiosk instalado con auto-arranque (${BOOT_MODE}, usuario: ${RUN_USER}, auto-update GitHub cada 2 min). Portal: http://${DESIRED_HOST}.local:8080"

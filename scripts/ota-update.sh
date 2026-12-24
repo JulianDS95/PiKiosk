@@ -105,7 +105,7 @@ if [[ -d "${REPO_DIR}/config/systemd" ]]; then
   sed -i "s|^Environment=XDG_RUNTIME_DIR=.*|Environment=XDG_RUNTIME_DIR=/run/user/${DISP_UID}|" /etc/systemd/system/rpi-kiosk-display.service 2>/dev/null || true
   rm -f /etc/systemd/system/graphical.target.wants/rpi-kiosk-display.service 2>/dev/null || true
   systemctl daemon-reload 2>/dev/null || true
-  systemctl enable rpi-kiosk-display.service rpi-kiosk-ota.timer 2>/dev/null || true
+  systemctl enable rpi-kiosk-api.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer 2>/dev/null || true
 fi
 
 rm -rf /dev/shm/rpi-kiosk-webcache* 2>/dev/null || true
