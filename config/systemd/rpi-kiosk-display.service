@@ -16,6 +16,8 @@ ExecStart=/opt/rpi-kiosk/scripts/kiosk-launcher.sh
 Restart=always
 RestartSec=5
 TimeoutStopSec=10
+MemoryHigh=520M
+OOMScoreAdjust=100
 StandardOutput=journal
 StandardError=journal
 

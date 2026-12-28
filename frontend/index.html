@@ -26,11 +26,49 @@
     <!-- Wi-Fi inline + ver/ocultar -->
     <section id="tab-wifi" class="panel active">
       <div class="row-between">
-        <h2>Redes cercanas</h2>
+        <h2>Red Wi-Fi</h2>
         <button id="btnScan" class="btn-secondary">Escanear</button>
       </div>
+      <div id="wifiCurrentBox" class="card muted small">Comprobando red actual…</div>
       <p class="muted small">Toca una red para escribir su contraseña ahí mismo.</p>
       <div id="wifiList" class="list"></div>
+      <form id="wifiManualForm" class="card">
+        <strong>Conectar a red manual u oculta</strong>
+        <label>Nombre de red (SSID)
+          <input id="manualSsid" type="text" required autocomplete="off" placeholder="Nombre exacto de la red" />
+        </label>
+        <label>Contraseña (vacía si es abierta)
+          <div class="pass-wrap">
+            <input id="manualPass" type="password" autocomplete="new-password" placeholder="Contraseña Wi-Fi" />
+            <button type="button" class="btn-eye" data-toggle-pass="manualPass">Ver</button>
+          </div>
+        </label>
+        <button type="submit" class="btn-primary">Conectar</button>
+      </form>
+      <form id="wifiCountryForm" class="card">
+        <div class="row-between">
+          <strong>País regulatorio Wi-Fi (5 GHz / canales 12-13)</strong>
+          <span id="wifiCountryBadge" class="small muted">—</span>
+        </div>
+        <div class="pass-wrap">
+          <select id="wifiCountrySelect">
+            <option value="AR">Argentina (AR)</option>
+            <option value="ES">España (ES)</option>
+            <option value="MX">México (MX)</option>
+            <option value="CO">Colombia (CO)</option>
+            <option value="CL">Chile (CL)</option>
+            <option value="PE">Perú (PE)</option>
+            <option value="UY">Uruguay (UY)</option>
+            <option value="CR">Costa Rica (CR)</option>
+            <option value="BR">Brasil (BR)</option>
+            <option value="US">Estados Unidos (US)</option>
+            <option value="GB">Reino Unido (GB)</option>
+            <option value="DE">Alemania (DE)</option>
+          </select>
+          <button type="submit" class="btn-secondary">Guardar</button>
+        </div>
+        <p id="wifiCountryMsg" class="muted small status-msg" style="margin:0;"></p>
+      </form>
       <p id="wifiMsg" class="muted small status-msg"></p>
     </section>
 
@@ -133,9 +171,9 @@
         <p id="screenMsg" class="muted small"></p>
       </div>
 
-      <form id="displayForm" class="card">
+      <form id="rotationForm" class="card">
         <div class="row-between">
-          <strong>Rotación, HDMI-CEC y reinicio semanal</strong>
+          <strong>Rotación y escala de pantalla</strong>
           <span id="rotSysBadge" class="small muted">0°</span>
         </div>
         <div class="row-2">
@@ -151,6 +189,19 @@
             <input id="dispScale" type="number" step="0.1" min="0.5" max="2" value="1" />
           </label>
         </div>
+        <label>Modo de rotación
+          <select id="dispRotMode">
+            <option value="auto">Automático (HDMI + respaldo CSS/mpv)</option>
+            <option value="software">Solo reproductor (CSS/mpv — siempre funciona)</option>
+            <option value="hardware">Solo HDMI (wlr-randr/xrandr)</option>
+          </select>
+        </label>
+        <button type="submit" class="btn-primary">Guardar orientación</button>
+        <p id="rotSysMsg" class="muted small status-msg" style="margin:0;"></p>
+      </form>
+
+      <form id="cecForm" class="card">
+        <strong>Encendido y apagado programado (HDMI-CEC)</strong>
         <div class="row-2">
           <label>Encender TV (CEC)
             <input id="dispOn" type="time" value="07:00" />
@@ -159,6 +210,16 @@
             <input id="dispOff" type="time" value="22:00" />
           </label>
         </div>
+        <div class="controls-grid">
+          <button type="submit" class="btn-primary">Guardar horario</button>
+          <button type="button" id="btnCecOn" class="btn-secondary">TV ON</button>
+          <button type="button" id="btnCecOff" class="btn-secondary">TV OFF</button>
+        </div>
+        <p id="cecMsg" class="muted small status-msg" style="margin:0;"></p>
+      </form>
+
+      <form id="rebootForm" class="card">
+        <strong>Reinicio programado</strong>
         <div class="row-2">
           <label>Reinicio semanal
             <select id="rebootDay">
@@ -173,16 +234,13 @@
             <input id="rebootTime" type="time" value="03:30" />
           </label>
         </div>
-        <div class="controls-grid">
-          <button type="submit" class="btn-primary">Aplicar ajustes</button>
-          <button type="button" id="btnCecOn" class="btn-secondary">TV ON</button>
-          <button type="button" id="btnCecOff" class="btn-secondary">TV OFF</button>
-        </div>
+        <button type="submit" class="btn-primary">Guardar reinicio programado</button>
+        <p id="rebootMsg" class="muted small status-msg" style="margin:0;"></p>
       </form>
 
       <div class="card">
         <strong>Flota, OTA y mantenimiento</strong>
-        <div id="otaBox" class="muted small">Auto-OTA activo (revisa GitHub cada 2 min).</div>
+        <div id="otaBox" class="muted small">Auto-OTA activo (revisa GitHub cada 10 min).</div>
         <div id="otaInstallWarn" class="warn-box" style="display:none;">
           Este commit cambió <code>install.sh</code> o servicios de sistema. Para aplicar esos cambios ejecuta en la Pi:
           <code>cd ~/PiKiosk &amp;&amp; sudo bash install.sh &amp;&amp; sudo reboot</code>
@@ -193,6 +251,14 @@
           <button type="button" id="btnRebootPi" class="btn-danger">Reiniciar Pi</button>
         </div>
         <p id="sysMsg" class="muted small status-msg"></p>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
+          <strong>Diagnóstico en vivo (pantalla, Wi-Fi y energía)</strong>
+          <button type="button" id="btnDiag" class="btn-secondary">Ejecutar</button>
+        </div>
+        <pre id="diagBox" class="logs">Pulsa Ejecutar para ver el estado real de wlr-randr/xrandr, kanshi, nmcli, país Wi-Fi y throttling.</pre>
       </div>
 
       <div class="card">

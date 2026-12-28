@@ -98,7 +98,7 @@ cd ~/PiKiosk && sudo bash install.sh && sudo reboot
 Solo cuando generes un `.zip` nuevo y quieras publicarlo en [github.com/JulianDS95/PiKiosk](https://github.com/JulianDS95/PiKiosk) para que la Raspberry Pi lo descargue:
 
 - Descomprímelo y súbelo en GitHub → **Add file → Upload files** → **Commit changes** (los archivos `install.sh`, `backend/`, `frontend/`, `scripts/` y `config/` deben quedar en la **raíz** del repositorio, sin una carpeta extra envolviéndolos).
-- Una vez subido, la Raspberry Pi lo instala sola en ~2 minutos (o al instante con `sudo /opt/rpi-kiosk/scripts/ota-update.sh update`).
+- Una vez subido, la Raspberry Pi lo instala sola en ~10 minutos (o al instante con `sudo /opt/rpi-kiosk/scripts/ota-update.sh update`).
 
 ---
 

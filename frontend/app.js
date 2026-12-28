@@ -23,6 +23,7 @@ function syncDisplayUI(disp, forceForm = false) {
   });
   if (forceForm || !displayFormLoaded) {
     if ($('#dispRot')) $('#dispRot').value = String(rot);
+    if ($('#dispRotMode')) $('#dispRotMode').value = disp.rotation_mode || 'auto';
     if ($('#dispScale') && disp.scale != null) $('#dispScale').value = String(disp.scale);
     if ($('#dispOn') && disp.display_on_time) $('#dispOn').value = disp.display_on_time;
     if ($('#dispOff') && disp.display_off_time) $('#dispOff').value = disp.display_off_time;
@@ -58,14 +59,27 @@ async function refreshAll() {
   try {
     const stRes = await fetch('/api/status');
     const st = await stRes.json();
-    $('#connLabel').textContent = st.wifi?.online ? 'En línea' : 'Offline / AP';
+    const w = st.wifi || {};
+    $('#connLabel').textContent = w.online ? 'En línea' : (w.ssid ? 'Red local' : 'Offline / AP');
+    const wBox = $('#wifiCurrentBox');
+    if (wBox) {
+      if (w.ssid) {
+        const netState = w.online ? 'Con Internet' : 'Red local (sin Internet)';
+        wBox.textContent = 'Conectada a: ' + w.ssid + ' · IP: ' + (w.ip || 'sin IP') + ' · ' + netState;
+      } else if (w.ip) {
+        const netState = w.online ? 'Con Internet' : 'Red local (sin Internet)';
+        wBox.textContent = 'Red activa · IP: ' + w.ip + ' · ' + netState;
+      } else {
+        wBox.textContent = 'Sin red Wi-Fi activa' + (w.ap_mode ? ' (Modo punto de acceso de rescate)' : '');
+      }
+    }
     const ota = st.ota || {};
     const otaBox = $('#otaBox');
     if (otaBox) {
       if (ota.commit && ota.commit !== '—') {
         otaBox.textContent = 'Commit: ' + ota.commit + ' · ' + (ota.message || 'OK') + (ota.last_check ? ' · Última revisión: ' + ota.last_check : '');
       } else {
-        otaBox.textContent = 'Auto-OTA activo (revisa GitHub cada 2 min).';
+        otaBox.textContent = 'Auto-OTA activo (revisa GitHub cada 10 min).';
       }
     }
     const warn = $('#otaInstallWarn');
@@ -81,15 +95,98 @@ async function refreshAll() {
   }
 }
 
+async function connectToWifi(ssid, password, btn) {
+  const cleanSsid = String(ssid || '').trim();
+  if (!cleanSsid) {
+    $('#wifiMsg').textContent = 'Escribe el nombre de la red (SSID).';
+    return;
+  }
+  const origLabel = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Conectando…';
+  }
+  $('#wifiMsg').textContent = 'Conectando a ' + cleanSsid + '… (puede tardar hasta 30 s)';
+  try {
+    const r = await apiFetch('/api/wifi/connect', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ssid: cleanSsid, password: password || '' }),
+    });
+    let out = {};
+    try { out = await r.json(); } catch {}
+    if (out.ok) {
+      const hostHint = out.hostname_url || 'http://rpi-kiosk.local:8080';
+      $('#wifiMsg').textContent = 'Conectado a ' + (out.ssid || cleanSsid) + (out.ip ? ' (IP: ' + out.ip + ')' : '') + ' · También accesible en ' + hostHint;
+      selectedSsid = '';
+      showInlinePass = false;
+      if ($('#manualPass')) $('#manualPass').value = '';
+    } else {
+      const reason = out.error || out.detail || 'No se pudo conectar a la red.';
+      const rb = out.restored ? ' · Rollback: ' + out.restored : '';
+      $('#wifiMsg').textContent = reason + rb;
+    }
+  } catch {
+    $('#wifiMsg').textContent = 'Sin respuesta al conectar. Si la Pi cambió de IP, prueba abrir http://rpi-kiosk.local:8080 o mira la IP en la pantalla.';
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origLabel || 'Conectar';
+    }
+  }
+  await refreshAll();
+  await scanWifi();
+}
+
+async function loadWifiCountry() {
+  try {
+    const r = await fetch('/api/wifi/country');
+    if (!r.ok) return;
+    const d = await r.json();
+    const cc = String(d.country || '00').toUpperCase();
+    if ($('#wifiCountryBadge')) $('#wifiCountryBadge').textContent = cc === '00' ? 'Sin definir' : cc;
+    if ($('#wifiCountrySelect') && cc.length === 2 && cc !== '00') {
+      const opt = $('#wifiCountrySelect').querySelector('option[value="' + cc + '"]');
+      if (opt) $('#wifiCountrySelect').value = cc;
+    }
+  } catch {}
+}
+
+const wifiCountryForm = $('#wifiCountryForm');
+if (wifiCountryForm) {
+  wifiCountryForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const cc = $('#wifiCountrySelect')?.value || 'AR';
+    if ($('#wifiCountryMsg')) $('#wifiCountryMsg').textContent = 'Aplicando país ' + cc + '…';
+    try {
+      const r = await apiFetch('/api/wifi/country', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ country: cc }),
+      });
+      const out = await r.json();
+      if (out.ok) {
+        if ($('#wifiCountryBadge')) $('#wifiCountryBadge').textContent = out.country || cc;
+        if ($('#wifiCountryMsg')) $('#wifiCountryMsg').textContent = 'País Wi-Fi aplicado: ' + (out.country || cc) + '. Reescaneando…';
+        await scanWifi();
+      } else {
+        if ($('#wifiCountryMsg')) $('#wifiCountryMsg').textContent = out.error || 'No se pudo cambiar el país Wi-Fi.';
+      }
+    } catch {
+      if ($('#wifiCountryMsg')) $('#wifiCountryMsg').textContent = 'Error al guardar país Wi-Fi.';
+    }
+  });
+}
+
 function renderWifi() {
   $('#wifiList').innerHTML = (wifiNets || []).map((n) => {
-    const s = n.ssid.replace(/"/g, '&quot;');
+    const sAttr = esc(n.ssid);
+    const sText = esc(n.ssid);
+    const secText = esc(n.security || 'OPEN');
     const isSel = selectedSsid === n.ssid;
     return '<div class="wifi-card' + (isSel ? ' selected' : '') + '">' +
-      '<button type="button" class="wifi-row" data-ssid="' + s + '"><span><strong>' + n.ssid + '</strong><br><span class="muted small">' + n.security + '</span></span><span class="muted small">' + n.signal + '%</span></button>' +
-      (isSel ? '<form class="wifi-inline" data-conn="' + s + '">' +
+      '<button type="button" class="wifi-row" data-ssid="' + sAttr + '"><span><strong>' + sText + '</strong><br><span class="muted small">' + secText + '</span></span><span class="muted small">' + Number(n.signal || 0) + '%</span></button>' +
+      (isSel ? '<form class="wifi-inline" data-conn="' + sAttr + '">' +
         (n.security !== 'OPEN'
-          ? '<div class="pass-wrap"><input type="' + (showInlinePass ? 'text' : 'password') + '" class="inline-pass" placeholder="Contraseña de ' + s + '" /><button type="button" class="btn-eye" id="btnEye">' + (showInlinePass ? 'Ocultar' : 'Ver') + '</button></div>'
+          ? '<div class="pass-wrap"><input type="' + (showInlinePass ? 'text' : 'password') + '" class="inline-pass" placeholder="Contraseña de ' + sAttr + '" /><button type="button" class="btn-eye" id="btnEye">' + (showInlinePass ? 'Ocultar' : 'Ver') + '</button></div>'
           : '<span class="muted small">Red abierta</span>') +
         '<button type="submit" class="btn-primary">Conectar con rollback</button></form>' : '') +
       '</div>';
@@ -110,13 +207,18 @@ function renderWifi() {
   document.querySelectorAll('[data-conn]').forEach((f) => f.addEventListener('submit', async (e) => {
     e.preventDefault();
     const pass = f.querySelector('.inline-pass')?.value || '';
-    const r = await apiFetch('/api/wifi/connect', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ssid: f.dataset.conn, password: pass }),
-    });
-    const out = await r.json();
-    $('#wifiMsg').textContent = out.ok ? 'Conectado a ' + out.ssid : (out.detail || 'Falló. Rollback aplicado.');
+    const btn = f.querySelector('button[type="submit"]');
+    await connectToWifi(f.dataset.conn, pass, btn);
   }));
+}
+
+const wifiManualForm = $('#wifiManualForm');
+if (wifiManualForm) {
+  wifiManualForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = wifiManualForm.querySelector('button[type="submit"]');
+    await connectToWifi($('#manualSsid')?.value, $('#manualPass')?.value, btn);
+  });
 }
 
 async function scanWifi() {
@@ -230,7 +332,8 @@ function renderAssets() {
       '<div class="asset-head">' +
         '<div class="asset-meta"><span class="type-tag">' + esc(typeLabel(a.type)) + '</span>' +
           (a.type === 'video' && a.optimized === 'done' ? '<span class="opt-tag">H.264 optimizado</span>' : '') +
-          (a.type === 'video' && a.optimized === 'pending' ? '<span class="opt-tag">Optimizando…</span>' : '') +
+          (a.type === 'image' && a.optimized === 'done' ? '<span class="opt-tag">Imagen optimizada</span>' : '') +
+          ((a.type === 'video' || a.type === 'image') && a.optimized === 'pending' ? '<span class="opt-tag">Optimizando…</span>' : '') +
           '<div class="asset-title">' + esc(a.title) + '</div></div>' +
         '<button type="button" class="btn-primary small" data-play-asset="' + esc(a.id) + '">Reproducir</button>' +
       '</div>' +
@@ -384,6 +487,16 @@ $('#btnScreenshot').addEventListener('click', async () => {
   $('#screenMsg').textContent = 'Captura actualizada.';
 });
 
+function formatRotationSummary(d, rr) {
+  const rot = Number(d?.rotation ?? 0);
+  const base = 'Guardada: ' + (ROT_LABELS[rot] || (rot + '°'));
+  const method = d?.hw_rotated
+    ? ((rr?.output || d?.rotation_output || 'HDMI') + ' · ' + (rr?.method || d?.rotation_method || 'compositor'))
+    : 'Rotación en reproductor (CSS/mpv)';
+  const detail = rr?.detail || d?.rotation_detail || '';
+  return base + ' · ' + method + (detail ? ' · ' + detail : '');
+}
+
 document.querySelectorAll('[data-rot]').forEach((b) => b.addEventListener('click', async () => {
   const rot = Number(b.dataset.rot);
   if ($('#rotMsg')) $('#rotMsg').textContent = 'Aplicando ' + rot + '° y guardando…';
@@ -395,39 +508,71 @@ document.querySelectorAll('[data-rot]').forEach((b) => b.addEventListener('click
     if (!r.ok) throw new Error('rot_failed');
     const out = await r.json();
     syncDisplayUI(out.display, true);
-    const d = out.display || {};
-    const rr = out.rotate_result || {};
-    const modeInfo = d.hw_rotated
-      ? ((rr.output || d.rotation_output || 'HDMI') + ' · ' + (rr.method || d.rotation_method || 'compositor'))
-      : 'Rotación en reproductor (CSS/mpv)';
-    if ($('#rotMsg')) $('#rotMsg').textContent = 'Guardada: ' + (ROT_LABELS[rot] || (rot + '°')) + ' · ' + modeInfo;
+    if ($('#rotMsg')) $('#rotMsg').textContent = formatRotationSummary(out.display, out.rotate_result);
   } catch {
     if ($('#rotMsg')) $('#rotMsg').textContent = 'No se pudo cambiar la orientación.';
   }
 }));
 
-$('#displayForm').addEventListener('submit', async (e) => {
+$('#rotationForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('#rotSysMsg').textContent = 'Aplicando y guardando orientación…';
+  try {
+    const r = await apiFetch('/api/system/display', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rotation: Number($('#dispRot').value),
+        scale: Number($('#dispScale').value),
+        rotation_mode: $('#dispRotMode')?.value || 'auto',
+      }),
+    });
+    if (!r.ok) throw new Error('rot_failed');
+    const out = await r.json();
+    syncDisplayUI(out.display, true);
+    $('#rotSysMsg').textContent = formatRotationSummary(out.display, out.rotate_result);
+  } catch {
+    $('#rotSysMsg').textContent = 'No se pudo guardar la orientación.';
+  }
+});
+
+$('#cecForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const r = await apiFetch('/api/system/display', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      rotation: Number($('#dispRot').value), scale: Number($('#dispScale').value),
-      cec_enabled: true, display_on_time: $('#dispOn').value, display_off_time: $('#dispOff').value,
-      weekly_reboot_day: Number($('#rebootDay').value), weekly_reboot_time: $('#rebootTime').value,
+      cec_enabled: true,
+      display_on_time: $('#dispOn').value,
+      display_off_time: $('#dispOff').value,
     }),
   });
   if (r.ok) {
     const out = await r.json();
     syncDisplayUI(out.display, true);
-    const d = out.display || {};
-    const info = d.hw_rotated ? (d.rotation_output || 'HDMI') + ' (' + (d.rotation_method || 'hw') + ')' : 'reproductor CSS/mpv';
-    $('#sysMsg').textContent = 'Orientación (' + (d.rotation ?? 0) + '° · ' + info + ') y ajustes guardados.';
+    $('#cecMsg').textContent = 'Horario de encendido/apagado guardado.';
   } else {
-    $('#sysMsg').textContent = 'No se pudieron guardar los ajustes.';
+    $('#cecMsg').textContent = 'No se pudo guardar el horario CEC.';
   }
 });
 $('#btnCecOn').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'on' }) }));
 $('#btnCecOff').addEventListener('click', () => apiFetch('/api/system/display', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ power_action: 'off' }) }));
+
+$('#rebootForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const r = await apiFetch('/api/system/display', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      weekly_reboot_day: Number($('#rebootDay').value),
+      weekly_reboot_time: $('#rebootTime').value,
+    }),
+  });
+  if (r.ok) {
+    const out = await r.json();
+    syncDisplayUI(out.display, true);
+    $('#rebootMsg').textContent = 'Reinicio programado guardado.';
+  } else {
+    $('#rebootMsg').textContent = 'No se pudo guardar el reinicio programado.';
+  }
+});
 $('#btnOta').addEventListener('click', async () => {
   $('#sysMsg').textContent = 'Buscando cambios nuevos en GitHub…';
   try {
@@ -475,7 +620,42 @@ async function loadLogs() {
   }
 }
 
+async function runDiagnostics() {
+  const box = $('#diagBox');
+  if (!box) return;
+  box.textContent = 'Recopilando diagnóstico real…';
+  try {
+    const r = await fetch('/api/system/diagnostics');
+    if (!r.ok) throw new Error('diag_failed');
+    const d = await r.json();
+    const w = d.wifi || {};
+    const disp = d.display || {};
+    const ds = d.display_settings || {};
+    const hw = d.hardware || {};
+    const lines = [
+      'Equipo: ' + (hw.model || 'Raspberry Pi') + ' (' + (hw.arch || '?') + ', ' + (d.ram_available_mb ?? '?') + '/' + (d.ram_total_mb ?? '?') + ' MB RAM libre)',
+      'Temperatura: ' + (d.cpu_temp_c ?? '—') + ' °C · Throttle: ' + (d.throttled || 'N/A') + ' · SD libre: ' + (d.disk_free_mb ?? '?') + ' MB',
+      'Portal mDNS: http://' + (d.hostname || 'rpi-kiosk') + '.local:' + (d.http_port || 8080),
+      '--- PANTALLA ---',
+      'Servidor: ' + (disp.display_server || '?') + ' · Salida: ' + (disp.output || '—'),
+      'Transform Wayland: ' + (disp.wayland_transform || '—') + (disp.x11_line ? ' · X11: ' + disp.x11_line : ''),
+      'kanshi activo: ' + (disp.kanshi_running ? 'Sí' : 'No') + ' · config existe: ' + (disp.kanshi_config_exists ? 'Sí' : 'No'),
+      'Rotación guardada: ' + (ds.rotation ?? 0) + '° · Modo: ' + (ds.rotation_mode || 'auto') + ' · hw_rotated: ' + (ds.hw_rotated ? 'Sí' : 'No'),
+      'Detalle: ' + (ds.rotation_detail || ds.rotation_method || '—'),
+      '--- WI-FI ---',
+      'Interfaz: ' + (w.iface || '?') + ' · País: ' + (w.country || '00') + ' · SSID: ' + (w.ssid || '(ninguno)'),
+      'IP: ' + (w.ip || '—') + ' · Internet: ' + (w.online ? 'Sí' : 'No') + ' · AP rescate: ' + (w.ap_active ? 'Sí' : 'No'),
+      'rfkill: ' + (w.rfkill || '—'),
+      'NM devices: ' + (w.nm_devices || '—'),
+    ];
+    box.textContent = lines.join('\n');
+  } catch {
+    box.textContent = 'No se pudo obtener el diagnóstico en este momento.';
+  }
+}
+
 $('#btnScan').addEventListener('click', scanWifi);
 $('#btnRefreshLogs').addEventListener('click', loadLogs);
-refreshAll(); scanWifi(); loadSchedule(); loadNowPlaying(); loadLogs();
+if ($('#btnDiag')) $('#btnDiag').addEventListener('click', runDiagnostics);
+refreshAll(); scanWifi(); loadWifiCountry(); loadSchedule(); loadNowPlaying(); loadLogs();
 setInterval(loadNowPlaying, 3000);

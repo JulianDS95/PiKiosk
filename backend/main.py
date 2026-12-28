@@ -3,6 +3,7 @@
 - Subida local de medios con SHA-256, detección automática de X-Frame-Options/CSP, control de reproducción,
   captura de pantalla en vivo, rotación/HDMI-CEC, salud del sistema, widgets offline, clonado de flota y OTA.
 """
+import hashlib
 import io
 import json
 import os
@@ -12,10 +13,11 @@ import socket
 import subprocess
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from auth import (
@@ -36,6 +38,7 @@ from models import (
     UrlProbeRequest,
     WidgetStateRequest,
     WifiConnectRequest,
+    WifiCountryRequest,
 )
 from scheduler import evaluate_active_playlist
 from storage import BoundedJsonLogger, read_json_safe, write_json_atomic
@@ -72,7 +75,39 @@ cache = CacheEngine(
     logger=logger,
 )
 
-app = FastAPI(title="PiKiosk", version="2.1.0")
+def _sd_notify(msg: str) -> None:
+    sock_path = os.environ.get("NOTIFY_SOCKET", "")
+    if not sock_path:
+        return
+    addr = ("\0" + sock_path[1:]) if sock_path.startswith("@") else sock_path
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(msg.encode("utf-8"), addr)
+    except OSError:
+        pass
+
+
+def _watchdog_pinger(stop_evt: threading.Event) -> None:
+    while not stop_evt.wait(20.0):
+        _sd_notify("WATCHDOG=1")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    stop_evt = threading.Event()
+    _sd_notify("READY=1")
+    t = None
+    if os.environ.get("NOTIFY_SOCKET"):
+        t = threading.Thread(target=_watchdog_pinger, args=(stop_evt,), daemon=True)
+        t.start()
+    try:
+        yield
+    finally:
+        stop_evt.set()
+        _sd_notify("STOPPING=1")
+
+
+app = FastAPI(title="PiKiosk", version="2.2.0", lifespan=_lifespan)
 
 
 @app.middleware("http")
@@ -101,6 +136,7 @@ PAIRING_STATE = {
 DISPLAY_SETTINGS = read_json_safe(DISPLAY_STATE_PATH, {
     "rotation": cfg.get("display", {}).get("rotation", 0),
     "scale": cfg.get("display", {}).get("scale", 1.0),
+    "rotation_mode": cfg.get("display", {}).get("rotation_mode", "auto"),
     "hw_rotated": False,
     "rotation_method": "pending",
     "rotation_output": "",
@@ -115,19 +151,22 @@ DISPLAY_SETTINGS = read_json_safe(DISPLAY_STATE_PATH, {
 
 def _display_public() -> dict:
     rot = int(DISPLAY_SETTINGS.get("rotation", 0))
-    hw = bool(DISPLAY_SETTINGS.get("hw_rotated", False))
+    mode = str(DISPLAY_SETTINGS.get("rotation_mode", "auto"))
+    hw = False if mode == "software" else bool(DISPLAY_SETTINGS.get("hw_rotated", False))
     try:
         live = json.loads(Path("/dev/shm/rpi-kiosk-hw-rot-state").read_text(encoding="utf-8"))
-        if int(live.get("rot", -1)) == rot:
+        if int(live.get("rot", -1)) == rot and str(live.get("mode", mode)) == mode:
             hw = bool(live.get("hw_rotated", hw))
     except Exception:
         pass
     return {
         "rotation": rot,
         "scale": float(DISPLAY_SETTINGS.get("scale", 1.0)),
+        "rotation_mode": mode,
         "hw_rotated": hw,
         "rotation_method": str(DISPLAY_SETTINGS.get("rotation_method", "")),
         "rotation_output": str(DISPLAY_SETTINGS.get("rotation_output", "")),
+        "rotation_detail": str(DISPLAY_SETTINGS.get("rotation_detail", "")),
     }
 WIDGET_STATE = read_json_safe(WIDGETS_PATH, {
     "notice_title": "Aviso importante",
@@ -145,8 +184,13 @@ def _save_player_state() -> None:
 
 def _run_json_cmd(cmd: list[str], timeout: int = 25) -> dict:
     try:
-        out = subprocess.check_output(cmd, text=True, timeout=timeout)
-        return json.loads(out)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        raw = (proc.stdout or "").strip()
+        if raw:
+            return json.loads(raw)
+        err = (proc.stderr or f"Salida vacía (rc={proc.returncode})").strip()
+        logger.log("ERROR", "watchdog", f"Comando falló {cmd[0]}: {err}")
+        return {"ok": False, "error": err}
     except Exception as exc:
         logger.log("ERROR", "watchdog", f"Comando falló {cmd[0]}: {exc}")
         return {"ok": False, "error": str(exc)}
@@ -176,7 +220,7 @@ def _detect_local_ip(wifi_ip: str = "") -> str:
     return "192.168.42.1"
 
 
-_WIFI_CACHE = {"online": False, "ip": "", "updated_at": 0.0}
+_WIFI_CACHE = {"online": False, "ip": "", "ssid": "", "updated_at": 0.0}
 _HW_CACHE = {"temp_c": None, "throttled": "N/A", "updated_at": 0.0}
 _OPTIMIZE_LOCK = threading.Lock()
 
@@ -208,11 +252,28 @@ def _refresh_hw_cache_once() -> None:
     _HW_CACHE["updated_at"] = time.time()
 
 
+def _detect_active_ssid() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nmcli", "-t", "-f", "TYPE,DEVICE,STATE,CONNECTION", "dev"],
+            text=True, timeout=2, stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            parts = line.split(":", 3)
+            if len(parts) == 4 and parts[0] == "wifi" and parts[2] == "connected":
+                return parts[3].strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _refresh_wifi_cache_once() -> None:
     ip = _detect_local_ip("")
     online = _quick_online_check()
+    ssid = _detect_active_ssid()
     _WIFI_CACHE["ip"] = ip
     _WIFI_CACHE["online"] = online
+    _WIFI_CACHE["ssid"] = ssid
     _WIFI_CACHE["updated_at"] = time.time()
 
 
@@ -235,7 +296,82 @@ threading.Thread(target=_wifi_cache_worker, daemon=True).start()
 def _get_wifi_status_fast() -> dict:
     if not _WIFI_CACHE["ip"]:
         _WIFI_CACHE["ip"] = _detect_local_ip("")
-    return {"online": bool(_WIFI_CACHE["online"]), "ip": _WIFI_CACHE["ip"]}
+    return {
+        "online": bool(_WIFI_CACHE["online"]),
+        "ip": _WIFI_CACHE["ip"],
+        "ssid": str(_WIFI_CACHE.get("ssid", "")),
+    }
+
+
+def _low_prio_prefix() -> list[str]:
+    prefix: list[str] = []
+    if shutil.which("nice"):
+        prefix.extend(["nice", "-n", "15"])
+    if shutil.which("ionice"):
+        prefix.extend(["ionice", "-c3"])
+    return prefix
+
+
+def _probe_video_for_remux(file_path: Path, max_w: int) -> bool:
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe_bin, "-v", "error", "-print_format", "json",
+                "-show_streams", str(file_path),
+            ],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return False
+        info = json.loads(proc.stdout)
+        streams = info.get("streams") or []
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        if not v_streams:
+            return False
+        v = v_streams[0]
+        if v.get("codec_name") != "h264" or v.get("pix_fmt") != "yuv420p":
+            return False
+        if int(v.get("width") or 0) > max_w:
+            return False
+        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        for a in a_streams:
+            if a.get("codec_name") not in {"aac", "mp3"}:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _replace_optimized_asset(asset_id: str, old_path: Path, new_final: Path, label: str) -> None:
+    if new_final != old_path and old_path.exists():
+        old_path.unlink(missing_ok=True)
+    h = hashlib.sha256()
+    with new_final.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(262144), b""):
+            h.update(chunk)
+    new_sha = h.hexdigest()
+    new_url = f"/cache/{new_final.name}"
+    new_size = new_final.stat().st_size
+    entry = cache.manifest.get("entries", {}).get(asset_id)
+    if entry:
+        entry["local_path"] = str(new_final)
+        entry["local_url"] = new_url
+        entry["size_bytes"] = new_size
+        entry["sha256"] = new_sha
+        cache._save()
+    bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+    for a in bundle.get("assets", []):
+        if a.get("id") == asset_id:
+            a["source_url"] = new_url
+            a["sha256"] = new_sha
+            a["optimized"] = "done"
+    write_json_atomic(SCHEDULE_PATH, bundle, backup=False)
+    PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+    _save_player_state()
+    logger.log("INFO", "cache", f"{label}: {asset_id} ({new_size} B)")
 
 
 def _optimize_video_async(asset_id: str, file_path: Path) -> None:
@@ -252,16 +388,27 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
         tmp_out = DATA_DIR / "tmp" / f"{asset_id}.opt.mp4"
         with _OPTIMIZE_LOCK:
             try:
-                cmd = [
-                    ffmpeg_bin, "-y", "-i", str(file_path),
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                    "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "15",
-                    "-vf", f"scale='min({max_w},iw)':-2",
-                    "-movflags", "+faststart",
-                    "-c:a", "aac", "-b:a", "128k",
-                    "-threads", "2",
-                    str(tmp_out),
-                ]
+                can_remux = _probe_video_for_remux(file_path, max_w)
+                prio = _low_prio_prefix()
+                if can_remux:
+                    cmd = [
+                        *prio, ffmpeg_bin, "-y", "-i", str(file_path),
+                        "-c", "copy", "-movflags", "+faststart",
+                        str(tmp_out),
+                    ]
+                    label = "Video remuxeado rápido (H.264 ya compatible)"
+                else:
+                    cmd = [
+                        *prio, ffmpeg_bin, "-y", "-i", str(file_path),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "15",
+                        "-vf", f"scale='min({max_w},iw)':-2",
+                        "-movflags", "+faststart",
+                        "-c:a", "aac", "-b:a", "128k",
+                        "-threads", "2",
+                        str(tmp_out),
+                    ]
+                    label = "Video optimizado H.264 faststart"
                 proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
                 if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 10240:
                     tmp_out.unlink(missing_ok=True)
@@ -269,36 +416,64 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
                     return
                 new_final = file_path.with_suffix(".mp4")
                 os.replace(tmp_out, new_final)
-                if new_final != file_path and file_path.exists():
-                    file_path.unlink(missing_ok=True)
-                import hashlib
-                h = hashlib.sha256()
-                with new_final.open("rb") as fh:
-                    for chunk in iter(lambda: fh.read(262144), b""):
-                        h.update(chunk)
-                new_sha = h.hexdigest()
-                new_url = f"/cache/{new_final.name}"
-                entry = cache.manifest.get("entries", {}).get(asset_id)
-                if entry:
-                    entry["local_path"] = str(new_final)
-                    entry["local_url"] = new_url
-                    entry["size_bytes"] = new_final.stat().st_size
-                    entry["sha256"] = new_sha
-                    cache._save()
-                bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
-                for a in bundle.get("assets", []):
-                    if a.get("id") == asset_id:
-                        a["source_url"] = new_url
-                        a["sha256"] = new_sha
-                        a["optimized"] = "done"
-                write_json_atomic(SCHEDULE_PATH, bundle, backup=False)
-                PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
-                _save_player_state()
-                logger.log("INFO", "cache", f"Video optimizado H.264 faststart: {asset_id} ({new_final.stat().st_size} B)")
+                _replace_optimized_asset(asset_id, file_path, new_final, label)
             except Exception as exc:
                 tmp_out.unlink(missing_ok=True)
                 _set_asset_optimized(asset_id, "skipped")
                 logger.log("WARN", "cache", f"No se pudo optimizar {asset_id}: {exc}")
+
+    threading.Thread(target=_job, daemon=True).start()
+
+
+def _optimize_image_async(asset_id: str, file_path: Path) -> None:
+    def _job() -> None:
+        try:
+            from PIL import Image, ImageOps
+        except Exception:
+            _set_asset_optimized(asset_id, "skipped")
+            return
+        hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720"})
+        res_txt = str(hw.get("max_res", "1280x720"))
+        if "3840" in res_txt:
+            max_w, max_h = 3840, 2160
+        elif "1920" in res_txt:
+            max_w, max_h = 1920, 1080
+        else:
+            max_w, max_h = 1280, 720
+        tmp_out = DATA_DIR / "tmp" / f"{asset_id}.opt{file_path.suffix.lower() or '.jpg'}"
+        with _OPTIMIZE_LOCK:
+            try:
+                with Image.open(file_path) as im:
+                    if getattr(im, "is_animated", False) and getattr(im, "n_frames", 1) > 1:
+                        _set_asset_optimized(asset_id, "skipped")
+                        return
+                    im = ImageOps.exif_transpose(im)
+                    w, h = im.size
+                    ext = file_path.suffix.lower()
+                    if w <= max_w and h <= max_h and file_path.stat().st_size <= 1_800_000:
+                        _set_asset_optimized(asset_id, "done")
+                        return
+                    im.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+                    if ext == ".png":
+                        im.save(tmp_out, format="PNG", optimize=True)
+                    elif ext == ".webp":
+                        im.save(tmp_out, format="WEBP", quality=85, method=4)
+                    else:
+                        if im.mode not in ("RGB", "L"):
+                            im = im.convert("RGB")
+                        tmp_out = tmp_out.with_suffix(".jpg")
+                        im.save(tmp_out, format="JPEG", quality=85, optimize=True, progressive=True)
+                if not tmp_out.exists() or tmp_out.stat().st_size >= file_path.stat().st_size:
+                    tmp_out.unlink(missing_ok=True)
+                    _set_asset_optimized(asset_id, "done")
+                    return
+                new_final = file_path.with_suffix(tmp_out.suffix)
+                os.replace(tmp_out, new_final)
+                _replace_optimized_asset(asset_id, file_path, new_final, f"Imagen redimensionada ({w}x{h} -> max {max_w}x{max_h})")
+            except Exception as exc:
+                tmp_out.unlink(missing_ok=True)
+                _set_asset_optimized(asset_id, "skipped")
+                logger.log("WARN", "cache", f"No se pudo optimizar imagen {asset_id}: {exc}")
 
     threading.Thread(target=_job, daemon=True).start()
 
@@ -517,9 +692,19 @@ async def probe_url(body: UrlProbeRequest, _user: str = Depends(require_auth)):
     return await _probe_url_headers(body.url)
 
 
+def _etag_json_response(request: Request, payload: dict) -> Response:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    etag = '"' + hashlib.md5(raw).hexdigest() + '"'
+    inm = request.headers.get("if-none-match", "")
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if inm and inm.strip() == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=raw, media_type="application/json", headers=headers)
+
+
 # --- Control de reproducción ---
 @app.get("/api/player/state")
-def player_state():
+def player_state(request: Request):
     wifi = _get_wifi_status_fast()
     bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
     evaluated = evaluate_active_playlist(
@@ -536,7 +721,7 @@ def player_state():
     all_local_images = bool(pl) and len(image_paths) == len(pl)
     img_dur = next((int(it.get("duration_sec", 12) or 12) for it in pl if it.get("type") == "image"), 12)
     pairing = _build_pairing_info(wifi)
-    return {
+    payload = {
         **PLAYER_STATE,
         "pairing_required": PAIRING_STATE["pairing_required"],
         "cursor": PLAYLIST_CURSOR["index"],
@@ -552,8 +737,10 @@ def player_state():
         "ap_ssid": pairing.get("ap_ssid", ""),
         "rotation": int(DISPLAY_SETTINGS.get("rotation", 0)),
         "scale": float(DISPLAY_SETTINGS.get("scale", 1.0)),
-        "hw_rotated": bool(DISPLAY_SETTINGS.get("hw_rotated", False)),
+        "rotation_mode": str(DISPLAY_SETTINGS.get("rotation_mode", "auto")),
+        "hw_rotated": bool(_display_public().get("hw_rotated", False)),
     }
+    return _etag_json_response(request, payload)
 
 
 @app.post("/api/player/control")
@@ -675,9 +862,9 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
 
 
 @app.get("/api/player/current")
-def player_current(advance: bool = False):
+def player_current(request: Request, advance: bool = False):
     if PAIRING_STATE["pairing_required"] or PLAYER_STATE.get("mode") == "pairing":
-        return {
+        payload = {
             "pairing_required": True,
             "reason": "manual_pairing",
             "pairing": _build_pairing_info(),
@@ -687,10 +874,11 @@ def player_current(advance: bool = False):
             "control": PLAYER_STATE,
             "display": _display_public(),
         }
+        return _etag_json_response(request, payload) if not advance else JSONResponse(payload)
 
     if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
         wifi = _get_wifi_status_fast()
-        return {
+        payload = {
             "pairing_required": False,
             "fallback": False,
             "online": bool(wifi.get("online", False)),
@@ -711,6 +899,7 @@ def player_current(advance: bool = False):
             "local_path": "",
             "display": _display_public(),
         }
+        return _etag_json_response(request, payload) if not advance else JSONResponse(payload)
 
     wifi = _get_wifi_status_fast()
     bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
@@ -722,7 +911,7 @@ def player_current(advance: bool = False):
     )
     playlist = evaluated["playlist"]
     if not playlist:
-        return {
+        payload = {
             "pairing_required": True,
             "reason": "no_content",
             "pairing": _build_pairing_info(wifi),
@@ -732,6 +921,7 @@ def player_current(advance: bool = False):
             "control": PLAYER_STATE,
             "display": _display_public(),
         }
+        return _etag_json_response(request, payload) if not advance else JSONResponse(payload)
 
     if advance and not PLAYER_STATE.get("paused", False) and len(playlist) > 1:
         PLAYLIST_CURSOR["index"] = (PLAYLIST_CURSOR["index"] + 1) % len(playlist)
@@ -740,7 +930,7 @@ def player_current(advance: bool = False):
     nxt = (idx + 1) % len(playlist)
     item = {**playlist[idx], "muted": PLAYER_STATE.get("muted", True)}
     cache.touch(item["id"])
-    return {
+    payload = {
         "pairing_required": False,
         "fallback": False,
         "online": bool(wifi.get("online", False)),
@@ -752,6 +942,7 @@ def player_current(advance: bool = False):
         "next_item": playlist[nxt] if len(playlist) > 1 else None,
         "local_path": item.get("local_path", ""),
     }
+    return _etag_json_response(request, payload) if not advance else JSONResponse(payload)
 
 
 # --- Subida directa de archivos locales (drag & drop) ---
@@ -773,15 +964,17 @@ async def upload_media(file: UploadFile = File(...), _user: str = Depends(requir
         "sha256": saved["sha256"],
         "muted": PLAYER_STATE.get("muted", True),
         "embed_mode": "iframe",
-        "optimized": "pending" if saved["type"] == "video" else "",
+        "optimized": "pending" if saved["type"] in {"video", "image"} else "",
     })
     bundle["schedules"][0].setdefault("asset_ids", []).append(saved["id"])
     write_json_atomic(SCHEDULE_PATH, bundle, backup=True)
 
-    if saved["type"] == "video":
-        entry = cache.manifest.get("entries", {}).get(saved["id"], {})
-        if entry.get("local_path"):
+    entry = cache.manifest.get("entries", {}).get(saved["id"], {})
+    if entry.get("local_path"):
+        if saved["type"] == "video":
             _optimize_video_async(saved["id"], Path(entry["local_path"]))
+        elif saved["type"] == "image":
+            _optimize_image_async(saved["id"], Path(entry["local_path"]))
 
     # Si estaba esperando el primer contenido (QR) o en pausa de bienvenida, iniciar el loop de inmediato
     if not had_assets or PAIRING_STATE.get("pairing_required") or PLAYER_STATE.get("mode") == "pairing":
@@ -792,7 +985,7 @@ async def upload_media(file: UploadFile = File(...), _user: str = Depends(requir
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
         _save_player_state()
 
-    return {"ok": True, "asset": saved, "auto_started": not had_assets, "optimizing": saved["type"] == "video"}
+    return {"ok": True, "asset": saved, "auto_started": not had_assets, "optimizing": saved["type"] in {"video", "image"}}
 
 
 @app.delete("/api/media/{asset_id}")
@@ -820,7 +1013,59 @@ def wifi_scan():
 @app.post("/api/wifi/connect")
 def wifi_connect(body: WifiConnectRequest, _user: str = Depends(require_auth)):
     logger.log("INFO", "wifi", f"Intentando conectar a SSID {body.ssid}")
-    return _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "connect", body.ssid, body.password])
+    res = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "connect", body.ssid, body.password], timeout=55)
+    try:
+        _refresh_wifi_cache_once()
+    except Exception:
+        pass
+    host = str(cfg.get("hostname") or socket.gethostname() or "rpi-kiosk")
+    port = int(cfg.get("http_port", 8080))
+    if isinstance(res, dict):
+        res["hostname_url"] = f"http://{host}.local:{port}"
+    return res
+
+
+@app.get("/api/wifi/country")
+def wifi_country_get():
+    return _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "country-get"], timeout=10)
+
+
+@app.post("/api/wifi/country")
+def wifi_country_set(body: WifiCountryRequest, _user: str = Depends(require_auth)):
+    res = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "country-set", body.country], timeout=15)
+    logger.log("INFO", "wifi", f"País regulatorio Wi-Fi configurado: {body.country}")
+    return res
+
+
+@app.get("/api/system/diagnostics")
+def system_diagnostics():
+    wifi_d = _run_json_cmd(["sudo", "-n", WIFI_SCRIPT, "diag"], timeout=10)
+    disp_d = _run_json_cmd(["sudo", "-n", DISPLAY_SCRIPT, "diag"], timeout=10)
+    hw = read_json_safe(HW_PROFILE_PATH, {})
+    usage = shutil.disk_usage(DATA_DIR)
+    mem_total = mem_avail = 0
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total = int(line.split()[1]) // 1024
+            elif line.startswith("MemAvailable:"):
+                mem_avail = int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return {
+        "ok": True,
+        "hostname": str(cfg.get("hostname") or socket.gethostname() or "rpi-kiosk"),
+        "http_port": int(cfg.get("http_port", 8080)),
+        "hardware": hw,
+        "cpu_temp_c": _HW_CACHE.get("temp_c"),
+        "throttled": _HW_CACHE.get("throttled", "N/A"),
+        "ram_available_mb": mem_avail,
+        "ram_total_mb": mem_total,
+        "disk_free_mb": usage.free // (1024 * 1024),
+        "wifi": wifi_d,
+        "display": disp_d,
+        "display_settings": _display_public(),
+    }
 
 
 # --- Agenda visual ---
@@ -850,13 +1095,15 @@ def get_display():
 
 @app.post("/api/system/display")
 def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_auth)):
-    rotate_changed = (body.rotation is not None) or (body.scale is not None)
+    rotate_changed = (body.rotation is not None) or (body.scale is not None) or (body.rotation_mode is not None)
     reboot_changed = (body.weekly_reboot_day is not None) or (body.weekly_reboot_time is not None)
 
     if body.rotation is not None:
         DISPLAY_SETTINGS["rotation"] = body.rotation
     if body.scale is not None:
         DISPLAY_SETTINGS["scale"] = body.scale
+    if body.rotation_mode is not None:
+        DISPLAY_SETTINGS["rotation_mode"] = body.rotation_mode
     if body.cec_enabled is not None:
         DISPLAY_SETTINGS["cec_enabled"] = body.cec_enabled
     if body.display_on_time is not None:
@@ -872,11 +1119,12 @@ def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_au
 
     rot_val = int(DISPLAY_SETTINGS.get("rotation", 0))
     scale_val = float(DISPLAY_SETTINGS.get("scale", 1.0))
+    mode_val = str(DISPLAY_SETTINGS.get("rotation_mode", "auto"))
     rot_res: dict = {}
     if rotate_changed:
         try:
             proc = subprocess.run(
-                ["sudo", "-n", DISPLAY_SCRIPT, "rotate", str(rot_val), str(scale_val)],
+                ["sudo", "-n", DISPLAY_SCRIPT, "rotate", str(rot_val), str(scale_val), mode_val],
                 capture_output=True, text=True, timeout=15, check=False,
             )
             raw_out = (proc.stdout or "").strip()

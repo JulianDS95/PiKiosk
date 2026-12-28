@@ -4,7 +4,9 @@ After=local-fs.target network.target NetworkManager.service
 Wants=network.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=60s
 User=kiosk
 Group=kiosk
 WorkingDirectory=/opt/rpi-kiosk/backend
@@ -14,6 +16,8 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/rpi-kiosk/venv/bin/uvicorn main:app --host 0.0.0.0 --port 8080 --workers 1 --log-level warning
 Restart=always
 RestartSec=3
+MemoryHigh=256M
+MemoryMax=384M
 OOMScoreAdjust=-200
 NoNewPrivileges=no
 PrivateTmp=true

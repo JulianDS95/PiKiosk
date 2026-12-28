@@ -16,6 +16,18 @@ class WifiConnectRequest(BaseModel):
     password: str = Field(default="", max_length=128)
 
 
+class WifiCountryRequest(BaseModel):
+    country: str = Field(..., min_length=2, max_length=2)
+
+    @field_validator("country")
+    @classmethod
+    def check_country(cls, v: str) -> str:
+        cc = v.strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", cc):
+            raise ValueError("Código de país ISO inválido (2 letras, ej: AR, ES, MX, US).")
+        return cc
+
+
 class ResetPairingRequest(BaseModel):
     source: str = Field(default="web")
 
@@ -35,6 +47,7 @@ class UrlProbeRequest(BaseModel):
 class DisplaySettingsRequest(BaseModel):
     rotation: Optional[Literal[0, 90, 180, 270]] = None
     scale: Optional[float] = Field(default=None, ge=0.5, le=2.0)
+    rotation_mode: Optional[Literal["auto", "hardware", "software"]] = None
     cec_enabled: Optional[bool] = None
     display_on_time: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     display_off_time: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")

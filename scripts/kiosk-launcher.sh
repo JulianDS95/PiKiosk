@@ -233,47 +233,82 @@ read_saved_scale() {
   [[ -z "${s}" && -f "${CONFIG}" ]] && s="$(jq -r '.display.scale // empty' "${CONFIG}" 2>/dev/null || true)"
   echo "${s:-1.0}"
 }
+read_saved_rot_mode() {
+  local m=""
+  [[ -f "${DISPLAY_STATE_FILE}" ]] && m="$(jq -r '.rotation_mode // empty' "${DISPLAY_STATE_FILE}" 2>/dev/null || true)"
+  [[ -z "${m}" && -f "${CONFIG}" ]] && m="$(jq -r '.display.rotation_mode // empty' "${CONFIG}" 2>/dev/null || true)"
+  case "${m}" in auto|hardware|software) echo "${m}" ;; *) echo "auto" ;; esac
+}
 HW_ROTATED="false"
 apply_output_rotation() {
   local rot="$1"
   local scale="${2:-1.0}"
+  local mode="${3:-auto}"
   HW_ROTATED="false"
+  if [[ "${mode}" == "software" ]]; then
+    if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
+      local raw out
+      raw="$(wlr-randr 2>/dev/null || true)"
+      out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; if (name ~ /^HDMI/) {print name; exit}}')"
+      wlr-randr --output "${out:-HDMI-A-1}" --transform normal >/dev/null 2>&1 || true
+    elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xrandr >/dev/null 2>&1; then
+      local raw out
+      raw="$(xrandr --query 2>/dev/null || true)"
+      out="$(echo "${raw}" | awk '/^HDMI.* connected/ {print $1; exit}')"
+      xrandr --output "${out:-HDMI-1}" --rotate normal >/dev/null 2>&1 || true
+    fi
+    printf '{"rot":%s,"mode":"%s","hw_rotated":false}\n' "${rot}" "${mode}" > /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
+    chmod 644 /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
+    return 0
+  fi
+
   if [[ "${DISPLAY_SERVER}" == "wayland" ]] && command -v wlr-randr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="90"
     [[ "${rot}" == "180" ]] && tf="180"
     [[ "${rot}" == "270" ]] && tf="270"
-    local raw out
+    local raw out target_out actual
     raw="$(wlr-randr 2>/dev/null || true)"
     out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; enabled=($0 ~ /enabled/ || $0 !~ /disabled/); if (enabled && name ~ /^HDMI/) {print name; exit}}')"
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {name=$1; if ($0 ~ /enabled/) {print name; exit}}')"
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^HDMI/ {print $1; exit}')"
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {print $1; exit}')"
-    if wlr-randr --output "${out:-HDMI-A-1}" --transform "${tf}" --scale "${scale}" >/dev/null 2>&1 \
-       || wlr-randr --output "${out:-HDMI-A-1}" --transform "${tf}" >/dev/null 2>&1; then
-      HW_ROTATED="true"
+    target_out="${out:-HDMI-A-1}"
+    if wlr-randr --output "${target_out}" --transform "${tf}" --scale "${scale}" >/dev/null 2>&1 \
+       || wlr-randr --output "${target_out}" --transform "${tf}" >/dev/null 2>&1; then
+      sleep 0.35
+      actual="$(wlr-randr 2>/dev/null | awk -v t="${target_out}" '/^[^[:space:]]/{in_t=($1==t)} in_t && /Transform:/{print tolower($2); exit}' || true)"
+      [[ "${actual}" == "${tf}" ]] && HW_ROTATED="true"
     fi
   elif [[ "${DISPLAY_SERVER}" == "x11" ]] && command -v xrandr >/dev/null 2>&1; then
     local tf="normal"
     [[ "${rot}" == "90" ]] && tf="right"
     [[ "${rot}" == "180" ]] && tf="inverted"
     [[ "${rot}" == "270" ]] && tf="left"
-    local raw out
+    local raw out target_out line
     raw="$(xrandr --query 2>/dev/null || true)"
     out="$(echo "${raw}" | awk '/^HDMI.* connected/ {print $1; exit}')"
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/ connected/ {print $1; exit}')"
-    if xrandr --output "${out:-HDMI-1}" --rotate "${tf}" >/dev/null 2>&1; then
-      HW_ROTATED="true"
+    target_out="${out:-HDMI-1}"
+    if xrandr --output "${target_out}" --rotate "${tf}" >/dev/null 2>&1; then
+      sleep 0.25
+      line="$(xrandr --query 2>/dev/null | awk -v t="${target_out}" '$1==t && $2=="connected"{print; exit}' || true)"
+      if [[ "${tf}" == "normal" ]]; then
+        ! echo "${line}" | grep -qE '[[:space:]](left|right|inverted)[[:space:]]*\(' && HW_ROTATED="true"
+      elif echo "${line}" | grep -qE "[[:space:]]${tf}[[:space:]]*\("; then
+        HW_ROTATED="true"
+      fi
     fi
   fi
-  printf '{"rot":%s,"hw_rotated":%s}\n' "${rot}" "${HW_ROTATED}" > /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
+  printf '{"rot":%s,"mode":"%s","hw_rotated":%s}\n' "${rot}" "${mode}" "${HW_ROTATED}" > /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
   chmod 644 /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
 }
 
 CURRENT_ROT="$(read_saved_rotation)"
 CURRENT_SCALE="$(read_saved_scale)"
-LAST_ROT_SIG="${CURRENT_ROT}|${CURRENT_SCALE}"
-apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}"
+CURRENT_ROT_MODE="$(read_saved_rot_mode)"
+LAST_ROT_SIG="${CURRENT_ROT}|${CURRENT_SCALE}|${CURRENT_ROT_MODE}"
+apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}" "${CURRENT_ROT_MODE}"
 
 LOCAL_SCREEN="http://127.0.0.1:${HTTP_PORT}/kiosk-screen.html"
 ACTIVE_KEY=""
@@ -362,34 +397,85 @@ start_mpv_bg() {
   CHROME_PID=$!
 }
 
+STATE_ETAG=""
+STATE_TMP="${RUNTIME_TMP}/rpi-kiosk-state-${USER_UID}.json"
+STATE_HDR="${RUNTIME_TMP}/rpi-kiosk-state-${USER_UID}.hdr"
+STATE_IDLE_COUNT=0
+MODE="schedule"
+PAIRING_REQ="false"
+PAUSED="false"
+MUTED="true"
+MANUAL_URL=""
+EMBED_MODE="iframe"
+RELOAD_SEQ="0"
+ONLINE="false"
+ALL_LOCAL_VIDEOS="false"
+ALL_LOCAL_IMAGES="false"
+IMG_DELAY="12"
+P_IP="192.168.42.1"
+P_URL="http://192.168.42.1:${HTTP_PORT}"
+P_HOST="pikiosk"
+P_AP=""
+API_ROT=""
+API_SCALE=""
+API_ROT_MODE="auto"
+STATE_MEDIA_LINES=""
+STATE_VIDEO_LINES=""
+
 while true; do
-  STATE_JSON="$(curl -fsS --max-time 2 "http://127.0.0.1:${HTTP_PORT}/api/player/state" 2>/dev/null || echo '{}')"
-  MODE="$(echo "${STATE_JSON}" | jq -r '.mode // "schedule"')"
-  PAIRING_REQ="$(echo "${STATE_JSON}" | jq -r '.pairing_required // false')"
-  PAUSED="$(echo "${STATE_JSON}" | jq -r '.paused // false')"
-  MUTED="$(echo "${STATE_JSON}" | jq -r '.muted // true')"
-  MANUAL_URL="$(echo "${STATE_JSON}" | jq -r '.manual_url // ""')"
-  EMBED_MODE="$(echo "${STATE_JSON}" | jq -r '.manual_embed_mode // "iframe"')"
-  RELOAD_SEQ="$(echo "${STATE_JSON}" | jq -r '.reload_seq // 0')"
-  ONLINE="$(echo "${STATE_JSON}" | jq -r '.online // false')"
-  ALL_LOCAL_VIDEOS="$(echo "${STATE_JSON}" | jq -r '.all_local_videos // false')"
-  ALL_LOCAL_IMAGES="$(echo "${STATE_JSON}" | jq -r '.all_local_images // false')"
-  IMG_DELAY="$(echo "${STATE_JSON}" | jq -r '.image_duration_sec // 12')"
-  P_IP="$(echo "${STATE_JSON}" | jq -r '.pairing_ip // "192.168.42.1"')"
-  P_URL="$(echo "${STATE_JSON}" | jq -r '.pairing_url // "http://192.168.42.1:8080"')"
-  P_HOST="$(echo "${STATE_JSON}" | jq -r '.pairing_hostname // "pikiosk"')"
-  P_AP="$(echo "${STATE_JSON}" | jq -r '.ap_ssid // ""')"
-  API_ROT="$(echo "${STATE_JSON}" | jq -r '.rotation // empty')"
-  API_SCALE="$(echo "${STATE_JSON}" | jq -r '.scale // empty')"
+  ETAG_ARGS=()
+  [[ -n "${STATE_ETAG}" ]] && ETAG_ARGS=(-H "If-None-Match: ${STATE_ETAG}")
+  HTTP_CODE="$(curl -sS --max-time 2 -D "${STATE_HDR}" -o "${STATE_TMP}" -w '%{http_code}' "${ETAG_ARGS[@]}" "http://127.0.0.1:${HTTP_PORT}/api/player/state" 2>/dev/null || echo '000')"
+
+  if [[ "${HTTP_CODE}" == "304" ]]; then
+    STATE_IDLE_COUNT=$((STATE_IDLE_COUNT + 1))
+  elif [[ "${HTTP_CODE}" == "200" && -s "${STATE_TMP}" ]]; then
+    STATE_IDLE_COUNT=0
+    NEW_ETAG="$(awk 'tolower($1)=="etag:"{sub(/^[^:]+:[[:space:]]*/,""); sub(/\r$/,""); print; exit}' "${STATE_HDR}" 2>/dev/null || true)"
+    [[ -n "${NEW_ETAG}" ]] && STATE_ETAG="${NEW_ETAG}"
+    PARSED_VARS="$(jq -r '
+      "MODE=" + ((.mode // "schedule") | tostring | @sh),
+      "PAIRING_REQ=" + ((if .pairing_required == true then "true" else "false" end) | @sh),
+      "PAUSED=" + ((if .paused == true then "true" else "false" end) | @sh),
+      "MUTED=" + ((if .muted == false then "false" else "true" end) | @sh),
+      "MANUAL_URL=" + ((.manual_url // "") | tostring | @sh),
+      "EMBED_MODE=" + ((.manual_embed_mode // "iframe") | tostring | @sh),
+      "RELOAD_SEQ=" + ((.reload_seq // 0) | tostring | @sh),
+      "ONLINE=" + ((if .online == true then "true" else "false" end) | @sh),
+      "ALL_LOCAL_VIDEOS=" + ((if .all_local_videos == true then "true" else "false" end) | @sh),
+      "ALL_LOCAL_IMAGES=" + ((if .all_local_images == true then "true" else "false" end) | @sh),
+      "IMG_DELAY=" + ((.image_duration_sec // 12) | tostring | @sh),
+      "P_IP=" + ((.pairing_ip // "192.168.42.1") | tostring | @sh),
+      "P_URL=" + ((.pairing_url // "http://192.168.42.1:8080") | tostring | @sh),
+      "P_HOST=" + ((.pairing_hostname // "pikiosk") | tostring | @sh),
+      "P_AP=" + ((.ap_ssid // "") | tostring | @sh),
+      "API_ROT=" + ((if .rotation == null then "" else (.rotation | tostring) end) | @sh),
+      "API_SCALE=" + ((if .scale == null then "" else (.scale | tostring) end) | @sh),
+      "API_ROT_MODE=" + ((.rotation_mode // "auto") | tostring | @sh),
+      "STATE_MEDIA_LINES=" + (((.media_paths // []) | join("\n")) | @sh),
+      "STATE_VIDEO_LINES=" + (((.playlist_paths // []) | join("\n")) | @sh)
+    ' "${STATE_TMP}" 2>/dev/null || true)"
+    if [[ -n "${PARSED_VARS}" ]]; then
+      eval "${PARSED_VARS}"
+    fi
+  else
+    STATE_ETAG=""
+    STATE_IDLE_COUNT=0
+  fi
+
   if [[ -n "${API_ROT}" ]]; then
     CURRENT_ROT="${API_ROT}"
     CURRENT_SCALE="${API_SCALE:-1.0}"
-    ROT_SIG="${CURRENT_ROT}|${CURRENT_SCALE}"
+    CURRENT_ROT_MODE="${API_ROT_MODE:-auto}"
+    ROT_SIG="${CURRENT_ROT}|${CURRENT_SCALE}|${CURRENT_ROT_MODE}"
     if [[ "${ROT_SIG}" != "${LAST_ROT_SIG}" ]]; then
       LAST_ROT_SIG="${ROT_SIG}"
-      apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}"
+      apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}" "${CURRENT_ROT_MODE}"
     fi
   fi
+
+  POLL_SLEEP=2
+  [[ "${STATE_IDLE_COUNT}" -ge 3 ]] && POLL_SLEEP=3
 
   # Modo sin NEON (Raspberry Pi 1 / Zero W ARMv6) o DRM sin escritorio (Pi OS Lite): nunca abrir Chromium
   if [[ "${HAS_NEON}" == "false" || "${DISPLAY_SERVER}" == "drm" ]]; then
@@ -416,7 +502,7 @@ while true; do
     fi
 
     if [[ "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]]; then
-      mapfile -t MEDIA_LIST < <(echo "${STATE_JSON}" | jq -r '.media_paths[]?' | while IFS= read -r p; do [[ -f "$p" ]] && echo "$p"; done)
+      mapfile -t MEDIA_LIST < <(printf '%s\n' "${STATE_MEDIA_LINES}" | while IFS= read -r p; do [[ -n "$p" && -f "$p" ]] && echo "$p"; done)
       if [[ "${#MEDIA_LIST[@]}" -gt 0 ]]; then
         LIST_SIG="$(printf '%s|' "${MEDIA_LIST[@]}")"
         if [[ "${ALL_LOCAL_IMAGES}" == "true" && -n "${FEH_BIN}" && ( "${CURRENT_ROT}" == "0" || "${HW_ROTATED}" == "true" ) ]]; then
@@ -434,7 +520,7 @@ while true; do
             start_mpv_bg "${MUTED}" "${MEDIA_LIST[@]}"
           fi
         fi
-        sleep 2
+        sleep "${POLL_SLEEP}"
         continue
       fi
     fi
@@ -450,14 +536,14 @@ while true; do
       ACTIVE_KEY="${DESIRED_KEY}"
       start_image_bg 60 "${PAIRING_PNG}"
     fi
-    sleep 2
+    sleep "${POLL_SLEEP}"
     continue
   fi
 
   # Usar mpv nativo automáticamente para loops de solo videos locales (mejor RAM, 0 frames negros, sin cursor)
   if [[ -n "${MPV_BIN}" && "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]] && \
      [[ "${ALL_LOCAL_VIDEOS}" == "true" || "${PLAYBACK_MODE}" == "native_mpv" ]]; then
-    mapfile -t VIDEO_LIST < <(echo "${STATE_JSON}" | jq -r '.playlist_paths[]?' | while IFS= read -r p; do [[ -f "$p" ]] && echo "$p"; done)
+    mapfile -t VIDEO_LIST < <(printf '%s\n' "${STATE_VIDEO_LINES}" | while IFS= read -r p; do [[ -n "$p" && -f "$p" ]] && echo "$p"; done)
     if [[ "${#VIDEO_LIST[@]}" -gt 0 ]]; then
       LIST_SIG="$(printf '%s|' "${VIDEO_LIST[@]}")"
       DESIRED_KEY="mpv|${MUTED}|${CURRENT_ROT}|${HW_ROTATED}|${RELOAD_SEQ}|${LIST_SIG}"
@@ -468,7 +554,7 @@ while true; do
         start_mpv_bg "${MUTED}" "${VIDEO_LIST[@]}"
       fi
       LAST_ONLINE="${ONLINE}"
-      sleep 2
+      sleep "${POLL_SLEEP}"
       continue
     fi
   fi
@@ -500,5 +586,5 @@ while true; do
   fi
 
   LAST_ONLINE="${ONLINE}"
-  sleep 2
+  sleep "${POLL_SLEEP}"
 done
