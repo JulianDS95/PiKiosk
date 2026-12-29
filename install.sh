@@ -10,26 +10,42 @@ KIOSK_USER="kiosk"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_SRC="${SRC_DIR}/config/kiosk.example.json"
 UNINSTALL=0
+PURGE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) CONFIG_SRC="$2"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
+    --purge) UNINSTALL=1; PURGE=1; shift ;;
     *) echo "Argumento desconocido: $1" >&2; exit 1 ;;
   esac
 done
 
-[[ ${EUID} -ne 0 ]] && { echo "Ejecuta como root: sudo ./install.sh" >&2; exit 1; }
+[[ ${EUID} -ne 0 ]] && { echo "Ejecuta como root: sudo bash install.sh" >&2; exit 1; }
 
 if [[ ${UNINSTALL} -eq 1 ]]; then
-  systemctl disable --now rpi-kiosk-display.service rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer 2>/dev/null || true
+  systemctl disable --now rpi-kiosk-display.service rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer rpi-kiosk-ota.service 2>/dev/null || true
   rm -f /etc/systemd/system/rpi-kiosk-*.service /etc/systemd/system/rpi-kiosk-*.timer
   rm -f /etc/sysctl.d/99-rpi-kiosk.conf /etc/systemd/journald.conf.d/rpi-kiosk.conf /etc/sudoers.d/rpi-kiosk /etc/cron.d/rpi-kiosk-reboot
   rm -f /etc/lightdm/lightdm.conf.d/99-pikiosk-autologin.conf
   rm -f /home/*/.config/autostart/rpi-kiosk.desktop
-  sed -i '/rpi-kiosk\/scripts\/kiosk-launcher\.sh/d' /home/*/.config/labwc/autostart /home/*/.config/lxsession/LXDE-pi/autostart 2>/dev/null || true
+  for f in /home/*/.config/labwc/autostart /home/*/.config/lxsession/LXDE-pi/autostart; do
+    [[ -f "${f}" ]] && sed -i '/rpi-kiosk\/scripts\/kiosk-launcher\.sh/d' "${f}" 2>/dev/null || true
+  done
+  for f in /home/*/.config/kanshi/config; do
+    [[ -f "${f}" ]] && sed -i '/# BEGIN PIKIOSK-ROTATION/,/# END PIKIOSK-ROTATION/d' "${f}" 2>/dev/null || true
+  done
   systemctl daemon-reload
-  echo "[*] Servicios y autoarranque removidos."
+  if [[ ${PURGE} -eq 1 ]]; then
+    nmcli con delete rpi-kiosk-rescue-ap 2>/dev/null || true
+    rm -rf "${APP_DIR}" /opt/rpi-kiosk-src "${ETC_DIR}" "${DATA_DIR}" "${BACKUP_DIR}"
+    rm -rf /dev/shm/rpi-kiosk-* /run/rpi-kiosk-offline-since /tmp/rpi-kiosk-* /usr/share/icons/pikiosk-hidden
+    rm -rf "${SRC_DIR}" 2>/dev/null || true
+    userdel -r "${KIOSK_USER}" 2>/dev/null || true
+    echo "[*] PiKiosk desinstalado por completo (incluyendo datos, caché, logs, repo y usuario ${KIOSK_USER})."
+  else
+    echo "[*] Servicios y autoarranque removidos (los datos en ${DATA_DIR} y ${ETC_DIR} se conservaron; usa --purge para borrar todo)."
+  fi
   exit 0
 fi
 
@@ -125,6 +141,8 @@ kiosk ALL=(root) NOPASSWD: /opt/rpi-kiosk/scripts/ota-update.sh *
 kiosk ALL=(root) NOPASSWD: /opt/rpi-kiosk/scripts/tunnel-manager.sh *
 kiosk ALL=(root) NOPASSWD: /sbin/reboot
 kiosk ALL=(root) NOPASSWD: /usr/bin/systemctl restart rpi-kiosk-display.service
+kiosk ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block rpi-kiosk-ota.service
+kiosk ALL=(root) NOPASSWD: /usr/bin/systemctl start rpi-kiosk-ota.service
 EOF
 chmod 0440 /etc/sudoers.d/rpi-kiosk
 
@@ -321,4 +339,4 @@ systemctl daemon-reload
 systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
 systemctl restart rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
 
-echo "[OK] PiKiosk instalado con auto-arranque (${BOOT_MODE}, usuario: ${RUN_USER}, auto-update GitHub cada 2 min). Portal: http://${DESIRED_HOST}.local:8080"
+echo "[OK] PiKiosk instalado con auto-arranque (${BOOT_MODE}, usuario: ${RUN_USER}, auto-update GitHub cada 10 min). Portal: http://${DESIRED_HOST}.local:8080"

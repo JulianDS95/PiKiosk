@@ -1256,17 +1256,28 @@ def fleet_import(payload: dict, _user: str = Depends(require_auth)):
     return {"ok": True}
 
 
+@app.get("/api/fleet/ota")
+def fleet_ota_status():
+    return read_json_safe(OTA_STATUS_PATH, {"ok": True, "commit": "—", "message": "Sin verificaciones OTA registradas aún."})
+
+
 @app.post("/api/fleet/ota")
 def fleet_ota(_user: str = Depends(require_auth)):
     try:
-        subprocess.Popen(
-            ["sudo", "-n", OTA_SCRIPT, "update"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
+        # Ejecutar mediante systemd para que al reiniciar rpi-kiosk-api.service NO se mate al actualizador
+        res = subprocess.run(
+            ["sudo", "-n", "/usr/bin/systemctl", "start", "--no-block", "rpi-kiosk-ota.service"],
+            capture_output=True, text=True, timeout=5, check=False,
         )
+        if res.returncode != 0:
+            subprocess.Popen(
+                ["sudo", "-n", OTA_SCRIPT, "update"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
         logger.log("INFO", "ota", "Verificación/actualización OTA disparada desde el portal.")
-        return {"ok": True, "started": True, "message": "Buscando cambios en GitHub en segundo plano…"}
+        return {"ok": True, "started": True, "message": "Buscando cambios en GitHub… actualiza en ~15 s."}
     except Exception as exc:
         logger.log("ERROR", "ota", f"Error al iniciar OTA: {exc}")
         return {"ok": False, "error": str(exc)}
