@@ -522,6 +522,7 @@ API_ROT_MODE="auto"
 CACHED_WEB_URL=""
 RESOLVED_URL=""
 NATIVE_URL=""
+DOOHMAIN_MPV="false"
 NATIVE_ROT_SIG=""
 STATE_MEDIA_LINES=""
 STATE_VIDEO_LINES=""
@@ -546,6 +547,7 @@ while true; do
       "CACHED_WEB_URL=" + ((.cached_web_url // "") | tostring | @sh),
       "RESOLVED_URL=" + ((.resolved_url // "") | tostring | @sh),
       "NATIVE_URL=" + ((.native_url // "") | tostring | @sh),
+      "DOOHMAIN_MPV=" + ((if .doohmain_mpv == true then "true" else "false" end) | @sh),
       "EMBED_MODE=" + ((.manual_embed_mode // "iframe") | tostring | @sh),
       "RELOAD_SEQ=" + ((.reload_seq // 0) | tostring | @sh),
       "ONLINE=" + ((if .online == true then "true" else "false" end) | @sh),
@@ -647,11 +649,15 @@ while true; do
     continue
   fi
 
-  # Usar mpv nativo automáticamente para loops de solo videos locales (mejor RAM, 0 frames negros, sin cursor)
-  if [[ -n "${MPV_BIN}" && "${MODE}" == "schedule" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]] && \
-     [[ "${ALL_LOCAL_VIDEOS}" == "true" || "${PLAYBACK_MODE}" == "native_mpv" ]]; then
+  # Usar mpv nativo automáticamente para loops de solo videos locales o escenas Doohmain cacheadas (mejor RAM, 0 frames negros, sin cursor)
+  if [[ -n "${MPV_BIN}" && "${PAIRING_REQ}" != "true" && "${PAUSED}" != "true" ]] && \
+     [[ ( "${MODE}" == "schedule" && ( "${ALL_LOCAL_VIDEOS}" == "true" || "${PLAYBACK_MODE}" == "native_mpv" ) ) || ( "${DOOHMAIN_MPV}" == "true" && "${ALL_LOCAL_VIDEOS}" == "true" ) ]]; then
     mapfile -t VIDEO_LIST < <(printf '%s\n' "${STATE_VIDEO_LINES}" | while IFS= read -r p; do [[ -n "$p" && -f "$p" ]] && echo "$p"; done)
     if [[ "${#VIDEO_LIST[@]}" -gt 0 ]]; then
+      if [[ "${ACTIVE_IS_NATIVE}" == "1" ]]; then
+        NATIVE_ROT_SIG=""
+        apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}" "${CURRENT_ROT_MODE}"
+      fi
       # Si estamos en fallback software y ya existen copias pre-rotadas en caché, usarlas para 0% CPU de rotación
       PLAY_LIST=("${VIDEO_LIST[@]}")
       PRE_ROTATED="0"

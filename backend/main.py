@@ -18,7 +18,9 @@ import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import asyncio
 from urllib.parse import urlencode, urljoin, urlparse
 import httpx
@@ -106,6 +108,8 @@ async def _lifespan(_app: FastAPI):
     if os.environ.get("NOTIFY_SOCKET"):
         t = threading.Thread(target=_watchdog_pinger, args=(stop_evt,), daemon=True)
         t.start()
+    t_hb = threading.Thread(target=_doohmain_heartbeat_worker, args=(stop_evt,), daemon=True)
+    t_hb.start()
     try:
         yield
     finally:
@@ -641,13 +645,19 @@ def _snapshot_web_url_async(url: str, force: bool = False) -> bool:
     return True
 
 
+DOOHMAIN_CACHE_DIR = DATA_DIR / "cache" / "doohmain"
 _DOOHMAIN_PATH_RE = re.compile(r"^(/webplayer/[A-Za-z0-9_-]+)(?:/(?:webplayer\.html|play/play\.html)?)?/?$")
 _DOOHMAIN_SCENES_START_RE = re.compile(r"var\s+scenes\s*=\s*")
 _DOOHMAIN_FOLDER_RE = re.compile(r"var\s+folder\s*=\s*['\"]([^'\"]+)['\"]\s*;")
+_DOOHMAIN_DOURL_RE = re.compile(r"(?:window\.)?dourl\s*=\s*['\"]([^'\"]+)['\"]")
+_DOOHMAIN_APIVERSION_RE = re.compile(r"(?:window\.)?apiversion\s*=\s*['\"]([^'\"]+)['\"]")
+_DOOHMAIN_VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".mkv"}
+_DOOHMAIN_MAX_VIDEO_BYTES = 250 * 1024 * 1024
 _DOOHMAIN_CACHE: dict[str, dict] = {}
 _DOOHMAIN_INFLIGHT: set[str] = set()
 _DOOHMAIN_LOCK = threading.Lock()
-_DOOHMAIN_TTL_SEC = 300
+_DOOHMAIN_TTL_SEC = 60
+_DOOHMAIN_HEARTBEAT_SEC = 30.0
 
 
 def _doohmain_base_url(raw_url: str) -> str:
@@ -663,82 +673,259 @@ def _doohmain_base_url(raw_url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}{m.group(1)}"
 
 
-def _fetch_doohmain_direct_url(raw_url: str) -> str:
+def _doohmain_safe_segment(val: str) -> bool:
+    return bool(val) and ".." not in val and bool(re.fullmatch(r"[A-Za-z0-9._-]+", val))
+
+
+def _doohmain_download_video(client: httpx.Client, base: str, folder: str, sc_id: str, filename: str, video_url: str, last_update: str) -> str:
+    if not _is_safe_web_url(video_url):
+        return ""
+    DOOHMAIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{base}|{folder}|{sc_id}|{filename}".encode("utf-8")).hexdigest()[:16]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:96]
+    dest = DOOHMAIN_CACHE_DIR / f"{key}_{safe_name}"
+    meta_path = DOOHMAIN_CACHE_DIR / f"{key}_{safe_name}.meta.json"
+    meta = read_json_safe(meta_path, {}) if meta_path.is_file() else {}
+    if dest.is_file() and dest.stat().st_size > 1024 and meta.get("url") == video_url and last_update and meta.get("last_update") == last_update:
+        return str(dest)
+
+    # Verifica encabezados para evitar descargas innecesarias cuando no cambió last_update
+    etag = ""
+    last_mod = ""
+    try:
+        head = client.head(video_url, headers={"User-Agent": "PiKiosk/1.0"})
+        if head.status_code == 200:
+            etag = (head.headers.get("etag") or "").strip()
+            last_mod = (head.headers.get("last-modified") or "").strip()
+            cl = int(head.headers.get("content-length") or 0)
+            if cl > _DOOHMAIN_MAX_VIDEO_BYTES:
+                return ""
+            if dest.is_file() and dest.stat().st_size > 1024 and meta.get("url") == video_url:
+                if (etag and meta.get("etag") == etag) or (last_mod and meta.get("last_modified") == last_mod):
+                    return str(dest)
+    except Exception:
+        if dest.is_file() and dest.stat().st_size > 1024 and meta.get("url") == video_url:
+            return str(dest)
+
+    tmp_path = dest.with_suffix(dest.suffix + ".tmp")
+    total = 0
+    try:
+        with client.stream("GET", video_url, headers={"User-Agent": "PiKiosk/1.0"}, timeout=30.0) as resp:
+            if resp.status_code != 200:
+                return str(dest) if (dest.is_file() and dest.stat().st_size > 1024) else ""
+            etag = (resp.headers.get("etag") or etag).strip()
+            last_mod = (resp.headers.get("last-modified") or last_mod).strip()
+            with open(tmp_path, "wb") as fh:
+                for chunk in resp.iter_bytes(65536):
+                    total += len(chunk)
+                    if total > _DOOHMAIN_MAX_VIDEO_BYTES:
+                        raise ValueError("video_too_large")
+                    fh.write(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+        if total <= 1024:
+            tmp_path.unlink(missing_ok=True)
+            return str(dest) if (dest.is_file() and dest.stat().st_size > 1024) else ""
+        os.replace(tmp_path, dest)
+        write_json_atomic(meta_path, {
+            "url": video_url,
+            "etag": etag,
+            "last_modified": last_mod,
+            "content_length": total,
+            "last_update": last_update,
+            "downloaded_at": time.time(),
+        })
+        logger.log("INFO", "cache", f"Video Doohmain cacheado para mpv: {safe_name} ({total} B)")
+        return str(dest)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        logger.log("WARN", "cache", f"No se pudo descargar video Doohmain {safe_name}: {exc}")
+        return str(dest) if (dest.is_file() and dest.stat().st_size > 1024) else ""
+
+
+def _fetch_doohmain_state(raw_url: str) -> dict:
     base = _doohmain_base_url(raw_url)
+    fallback = {
+        "url": raw_url,
+        "video_paths": [],
+        "video_urls": [],
+        "dourl": f"{base}/do.php" if base else "",
+        "apiversion": "web",
+        "scenes_sig": "",
+        "ts": time.time(),
+    }
     if not base or not _is_safe_web_url(base):
-        return raw_url
+        return fallback
     play_url = f"{base}/play/play.html"
     try:
-        with httpx.Client(follow_redirects=True, timeout=4.0, verify=False) as client:
+        with httpx.Client(follow_redirects=True, timeout=6.0, verify=False) as client:
             resp = client.get(play_url, headers={"User-Agent": "PiKiosk/1.0"})
-        if resp.status_code != 200 or not resp.text:
-            return raw_url
-        html = resp.text
-        fm = _DOOHMAIN_FOLDER_RE.search(html)
-        sm = _DOOHMAIN_SCENES_START_RE.search(html)
-        if not fm or not sm:
-            return raw_url
-        folder = fm.group(1).strip()
-        if not folder or not re.match(r"^[A-Za-z0-9_.-]+$", folder):
-            return raw_url
-        scenes_obj, _ = json.JSONDecoder().raw_decode(html, sm.end())
-        if not isinstance(scenes_obj, dict):
-            return raw_url
-        active_scenes = []
-        for k, v in scenes_obj.items():
-            if not str(k).isdigit() or not isinstance(v, dict):
-                continue
-            if str(v.get("deleted", "0")) == "1":
-                continue
-            if not str(v.get("id", "")).strip():
-                continue
-            active_scenes.append(v)
-        # Solo optimizamos cuando hay exactamente 1 escena activa en loop
-        if len(active_scenes) != 1:
-            return raw_url
-        sc = active_scenes[0]
-        qs = urlencode({
-            "ord": str(sc.get("ord", 0)),
-            "id": str(sc.get("id", "")),
-            "folder": folder,
-            "type": str(sc.get("type", "scenes") or "scenes"),
-        })
-        direct = f"{base}/play/player.html?{qs}"
-        if not _is_safe_web_url(direct):
-            return raw_url
-        return direct
+            if resp.status_code != 200 or not resp.text:
+                return fallback
+            html = resp.text
+            dm = _DOOHMAIN_DOURL_RE.search(html)
+            dourl = f"{base}/do.php"
+            if dm:
+                cand_do = urljoin(play_url, dm.group(1).strip())
+                if _is_safe_web_url(cand_do) and urlparse(cand_do).netloc == urlparse(base).netloc:
+                    dourl = cand_do
+            am = _DOOHMAIN_APIVERSION_RE.search(html)
+            apiversion = (am.group(1).strip().lower() if am else "web") or "web"
+            fallback["dourl"] = dourl
+            fallback["apiversion"] = apiversion
+
+            fm = _DOOHMAIN_FOLDER_RE.search(html)
+            sm = _DOOHMAIN_SCENES_START_RE.search(html)
+            if not fm or not sm:
+                return fallback
+            folder = fm.group(1).strip()
+            if not _doohmain_safe_segment(folder):
+                return fallback
+            scenes_obj, _ = json.JSONDecoder().raw_decode(html, sm.end())
+            if not isinstance(scenes_obj, dict):
+                return fallback
+            active_scenes: list[tuple[int, dict]] = []
+            for k, v in scenes_obj.items():
+                if not str(k).isdigit() or not isinstance(v, dict):
+                    continue
+                if str(v.get("deleted", "0")) == "1":
+                    continue
+                if not str(v.get("id", "")).strip():
+                    continue
+                try:
+                    ord_num = int(v.get("ord", k))
+                except Exception:
+                    ord_num = int(k)
+                active_scenes.append((ord_num, v))
+            active_scenes.sort(key=lambda pair: pair[0])
+            if not active_scenes or len(active_scenes) > 20:
+                return fallback
+
+            # Intentar resolver todas las escenas activas como videos puros (.mp4/.webm/etc.) para mpv
+            video_paths: list[str] = []
+            video_urls: list[str] = []
+            sig_parts: list[str] = []
+            all_videos = True
+            for ord_num, sc in active_scenes:
+                sc_id = str(sc.get("id", "")).strip()
+                sc_type = str(sc.get("type", "scenes") or "scenes").strip()
+                if not _doohmain_safe_segment(sc_id):
+                    all_videos = False
+                    break
+                sc_dir = f"sc_{sc_id}_{ord_num}" if sc_type == "prog" else f"sc_{sc_id}"
+                scene_json_url = f"{base}/play/{folder}/{sc_dir}/scene.json"
+                if not _is_safe_web_url(scene_json_url):
+                    all_videos = False
+                    break
+                s_resp = client.get(scene_json_url, headers={"User-Agent": "PiKiosk/1.0"})
+                if s_resp.status_code != 200 or not s_resp.text:
+                    all_videos = False
+                    break
+                s_data = s_resp.json()
+                scene_meta = s_data.get("scene") if isinstance(s_data, dict) else {}
+                scene_body = s_data.get("scene_data") if isinstance(s_data, dict) else {}
+                objs = scene_body.get("objects") if isinstance(scene_body, dict) else None
+                if not isinstance(objs, list):
+                    all_videos = False
+                    break
+                visible = [o for o in objs if isinstance(o, dict) and not o.get("hide")]
+                if len(visible) != 1 or str(visible[0].get("type", "")).strip().lower() != "videos":
+                    all_videos = False
+                    break
+                v_obj = visible[0]
+                v_name = str(v_obj.get("original") or v_obj.get("filename") or "").strip()
+                if not _doohmain_safe_segment(v_name) or Path(v_name).suffix.lower() not in _DOOHMAIN_VIDEO_EXTS:
+                    all_videos = False
+                    break
+                last_update = str((scene_meta or {}).get("last_update") or (scene_meta or {}).get("last_modified") or "")
+                video_url = f"{base}/play/{folder}/{sc_dir}/{v_name}"
+                local_vid = _doohmain_download_video(client, base, folder, sc_dir, v_name, video_url, last_update)
+                if not local_vid:
+                    all_videos = False
+                    break
+                video_paths.append(local_vid)
+                video_urls.append(video_url)
+                sig_parts.append(f"{sc_dir}:{v_name}:{last_update}")
+
+            if all_videos and video_paths:
+                return {
+                    "url": raw_url,
+                    "video_paths": video_paths,
+                    "video_urls": video_urls,
+                    "dourl": dourl,
+                    "apiversion": apiversion,
+                    "scenes_sig": "|".join(sig_parts),
+                    "ts": time.time(),
+                }
+
+            # Fallback cuando la escena tiene HTML/widgets/texto: si es escena única, player.html directo
+            if len(active_scenes) == 1:
+                ord_num, sc = active_scenes[0]
+                qs = urlencode({
+                    "ord": str(ord_num),
+                    "id": str(sc.get("id", "")),
+                    "folder": folder,
+                    "type": str(sc.get("type", "scenes") or "scenes"),
+                })
+                direct = f"{base}/play/player.html?{qs}"
+                if _is_safe_web_url(direct):
+                    return {
+                        "url": direct,
+                        "video_paths": [],
+                        "video_urls": [],
+                        "dourl": dourl,
+                        "apiversion": apiversion,
+                        "scenes_sig": f"html:{sc.get('id')}",
+                        "ts": time.time(),
+                    }
+            return fallback
     except Exception as exc:
         logger.log("WARN", "player", f"No se pudo optimizar webplayer Doohmain: {exc}")
-        return raw_url
+        return fallback
 
 
-def _resolve_doohmain_direct_url_sync(raw_url: str, force: bool = False) -> str:
+def _resolve_doohmain_state_sync(raw_url: str, force: bool = False) -> dict:
     if not _doohmain_base_url(raw_url):
-        return raw_url
+        return {"url": raw_url, "video_paths": [], "video_urls": [], "dourl": "", "apiversion": "", "scenes_sig": "", "ts": time.time()}
     now = time.time()
-    with _DOOHMAIN_LOCK:
-        cached = _DOOHMAIN_CACHE.get(raw_url)
-        if not force and cached and (now - cached["ts"]) < _DOOHMAIN_TTL_SEC:
-            return str(cached["url"])
-    direct = _fetch_doohmain_direct_url(raw_url)
-    with _DOOHMAIN_LOCK:
-        _DOOHMAIN_CACHE[raw_url] = {"url": direct, "ts": now}
-    if direct != raw_url:
-        logger.log("INFO", "player", f"Webplayer de escena única detectado; URL directa sin parpadeo: {direct}")
-    return direct
-
-
-def _get_doohmain_direct_url(raw_url: str, online: bool) -> str:
-    if not _doohmain_base_url(raw_url):
-        return raw_url
-    now = time.time()
-    need_refresh = False
-    resolved = raw_url
+    prev_sig = ""
     with _DOOHMAIN_LOCK:
         cached = _DOOHMAIN_CACHE.get(raw_url)
         if cached:
-            resolved = str(cached["url"])
-            need_refresh = online and (now - cached["ts"]) >= _DOOHMAIN_TTL_SEC
+            prev_sig = str(cached.get("scenes_sig") or "")
+            if not force and (now - float(cached.get("ts", 0) or 0)) < _DOOHMAIN_TTL_SEC:
+                return cached
+    state = _fetch_doohmain_state(raw_url)
+    with _DOOHMAIN_LOCK:
+        # Si la red falló temporalmente, conservar los videos cacheados previos si existen en disco
+        prev = _DOOHMAIN_CACHE.get(raw_url)
+        if not state.get("video_paths") and prev and prev.get("video_paths"):
+            existing = [p for p in prev["video_paths"] if Path(p).is_file()]
+            if len(existing) == len(prev["video_paths"]) and state.get("url") == raw_url:
+                state = {**prev, "ts": time.time()}
+        _DOOHMAIN_CACHE[raw_url] = state
+    new_sig = str(state.get("scenes_sig") or "")
+    if state.get("video_paths"):
+        logger.log("INFO", "player", f"Doohmain optimizado en mpv nativo ({len(state['video_paths'])} video/s, sin parpadeo).")
+    elif state.get("url") != raw_url:
+        logger.log("INFO", "player", f"Webplayer de escena única detectado; URL directa: {state['url']}")
+    if prev_sig and new_sig and new_sig != prev_sig:
+        PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+    return state
+
+
+def _get_doohmain_state(raw_url: str, online: bool) -> dict:
+    empty = {"url": raw_url, "video_paths": [], "video_urls": [], "dourl": "", "apiversion": "", "scenes_sig": "", "ts": 0.0}
+    if not _doohmain_base_url(raw_url):
+        return empty
+    now = time.time()
+    need_refresh = False
+    resolved = empty
+    with _DOOHMAIN_LOCK:
+        cached = _DOOHMAIN_CACHE.get(raw_url)
+        if cached:
+            resolved = cached
+            need_refresh = online and (now - float(cached.get("ts", 0) or 0)) >= _DOOHMAIN_TTL_SEC
         else:
             need_refresh = online
         if need_refresh and raw_url not in _DOOHMAIN_INFLIGHT:
@@ -749,27 +936,99 @@ def _get_doohmain_direct_url(raw_url: str, online: bool) -> str:
     if need_refresh:
         def _job() -> None:
             try:
-                direct = _fetch_doohmain_direct_url(raw_url)
-                with _DOOHMAIN_LOCK:
-                    _DOOHMAIN_CACHE[raw_url] = {"url": direct, "ts": time.time()}
-                if direct != raw_url:
-                    logger.log("INFO", "player", f"Webplayer de escena única detectado; URL directa sin parpadeo: {direct}")
+                _resolve_doohmain_state_sync(raw_url, force=True)
             finally:
                 with _DOOHMAIN_LOCK:
                     _DOOHMAIN_INFLIGHT.discard(raw_url)
 
         threading.Thread(target=_job, daemon=True).start()
-    return resolved
+
+    v_paths = [p for p in (resolved.get("video_paths") or []) if p and Path(p).is_file()]
+    if v_paths and len(v_paths) == len(resolved.get("video_paths") or []):
+        return {**resolved, "video_paths": v_paths}
+    return {**resolved, "video_paths": []}
+
+
+def _fetch_doohmain_direct_url(raw_url: str) -> str:
+    return str(_fetch_doohmain_state(raw_url).get("url") or raw_url)
+
+
+def _resolve_doohmain_direct_url_sync(raw_url: str, force: bool = False) -> str:
+    return str(_resolve_doohmain_state_sync(raw_url, force=force).get("url") or raw_url)
+
+
+def _get_active_doohmain_url() -> str:
+    if PAIRING_STATE.get("pairing_required") or PLAYER_STATE.get("paused") or PLAYER_STATE.get("mode") == "pairing":
+        return ""
+    if PLAYER_STATE.get("mode") == "url":
+        raw_m = str(PLAYER_STATE.get("manual_url") or "")
+        return raw_m if _doohmain_base_url(raw_m) else ""
+    if PLAYER_STATE.get("mode") == "schedule":
+        bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+        wifi = _get_wifi_status_fast()
+        evaluated = evaluate_active_playlist(
+            bundle,
+            cache.manifest.get("entries", {}),
+            cfg.get("timezone", "America/Argentina/Buenos_Aires"),
+            bool(wifi.get("online", False)),
+        )
+        pl = evaluated.get("playlist") or []
+        if pl:
+            cur_it = pl[PLAYLIST_CURSOR["index"] % len(pl)]
+            if cur_it.get("type") == "web":
+                raw_s = str(cur_it.get("source_url") or cur_it.get("play_url") or "")
+                return raw_s if _doohmain_base_url(raw_s) else ""
+    return ""
+
+
+def _doohmain_heartbeat_worker(stop_evt: threading.Event) -> None:
+    # Replica pingPlayer() de playlist_player.js (cada 30s) cuando PiKiosk reproduce el video en mpv o player.html nativo
+    if stop_evt.wait(3.0):
+        return
+    tz_name = cfg.get("timezone", "America/Argentina/Buenos_Aires")
+    try:
+        tz_info = ZoneInfo(tz_name)
+    except Exception:
+        tz_info = None
+    while not stop_evt.is_set():
+        try:
+            raw_url = _get_active_doohmain_url()
+            wifi = _get_wifi_status_fast()
+            if raw_url and bool(wifi.get("online", False)):
+                st = _get_doohmain_state(raw_url, True)
+                dourl = str(st.get("dourl") or "")
+                base = _doohmain_base_url(raw_url)
+                apiversion = str(st.get("apiversion") or "web").lower()
+                using_opt = bool(st.get("video_paths")) or ("/play/player.html?" in str(st.get("url") or ""))
+                if using_opt and apiversion == "web" and dourl and base and _is_safe_web_url(dourl) and urlparse(dourl).netloc == urlparse(base).netloc:
+                    now_dt = datetime.now(tz_info) if tz_info else datetime.now()
+                    date_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+                    with httpx.Client(follow_redirects=False, timeout=6.0, verify=False) as client:
+                        resp = client.get(
+                            dourl,
+                            params={"action": "player_active", "date": date_str, "_": str(int(time.time() * 1000))},
+                            headers={"User-Agent": "PiKiosk/1.0"},
+                        )
+                    if resp.status_code == 200 and resp.text.strip().lower() == "reboot":
+                        logger.log("INFO", "player", "Doohmain solicitó reboot/actualización; refrescando escena.")
+                        _resolve_doohmain_state_sync(raw_url, force=True)
+        except Exception:
+            pass
+        if stop_evt.wait(_DOOHMAIN_HEARTBEAT_SEC):
+            return
 
 
 def _resolve_web_play_url(url: str, online: bool) -> tuple[str, bool]:
     if not url or url.startswith("/widgets/"):
         return url, False
+    dm_state = _get_doohmain_state(url, online)
+    if dm_state.get("video_paths"):
+        return url, (not online)
     meta = _get_web_cache_meta(url)
     if online:
         if not meta or (time.time() - float(meta.get("cached_at", 0) or 0)) >= _WEB_CACHE_TTL_SEC:
             _snapshot_web_url_async(url, force=False)
-        return _get_doohmain_direct_url(url, True), False
+        return str(dm_state.get("url") or url), False
     if meta:
         return str(meta["local_url"]), True
     return url, False
@@ -1212,25 +1471,42 @@ def player_state(request: Request):
     cached_web_url = ""
     resolved_url = ""
     native_url = ""
+    doohmain_mpv = False
     if not PAIRING_STATE["pairing_required"] and PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
         raw_m = str(PLAYER_STATE["manual_url"])
-        resolved_u, is_off = _resolve_web_play_url(raw_m, online_now)
-        resolved_url = resolved_u
-        if is_off:
-            cached_web_url = resolved_u
-        elif resolved_u != raw_m and "/play/player.html?" in resolved_u:
-            native_url = resolved_u
+        dm_st = _get_doohmain_state(raw_m, online_now)
+        if dm_st.get("video_paths"):
+            video_paths = list(dm_st["video_paths"])
+            media_paths = list(dm_st["video_paths"])
+            all_local_videos = True
+            doohmain_mpv = True
+            resolved_url = raw_m
+        else:
+            resolved_u, is_off = _resolve_web_play_url(raw_m, online_now)
+            resolved_url = resolved_u
+            if is_off:
+                cached_web_url = resolved_u
+            elif resolved_u != raw_m and "/play/player.html?" in resolved_u:
+                native_url = resolved_u
     elif not PAIRING_STATE["pairing_required"] and PLAYER_STATE.get("mode") == "schedule" and pl:
         cur_it = pl[PLAYLIST_CURSOR["index"] % len(pl)]
         if cur_it.get("type") == "web":
             raw_s = str(cur_it.get("source_url") or cur_it.get("play_url") or "")
             if raw_s and not raw_s.startswith("/widgets/"):
-                resolved_u, is_off = _resolve_web_play_url(raw_s, online_now)
-                resolved_url = resolved_u
-                if is_off:
-                    cached_web_url = resolved_u
-                elif resolved_u != raw_s and "/play/player.html?" in resolved_u:
-                    native_url = resolved_u
+                dm_st = _get_doohmain_state(raw_s, online_now)
+                if dm_st.get("video_paths"):
+                    video_paths = list(dm_st["video_paths"])
+                    media_paths = list(dm_st["video_paths"])
+                    all_local_videos = True
+                    doohmain_mpv = True
+                    resolved_url = raw_s
+                else:
+                    resolved_u, is_off = _resolve_web_play_url(raw_s, online_now)
+                    resolved_url = resolved_u
+                    if is_off:
+                        cached_web_url = resolved_u
+                    elif resolved_u != raw_s and "/play/player.html?" in resolved_u:
+                        native_url = resolved_u
     payload = {
         **PLAYER_STATE,
         "pairing_required": PAIRING_STATE["pairing_required"],
@@ -1239,6 +1515,7 @@ def player_state(request: Request):
         "cached_web_url": cached_web_url,
         "resolved_url": resolved_url,
         "native_url": native_url,
+        "doohmain_mpv": doohmain_mpv,
         "all_local_videos": all_local_videos,
         "all_local_images": all_local_images,
         "image_duration_sec": max(3, img_dur),
@@ -1277,11 +1554,11 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         PLAYER_STATE["paused"] = False
     elif act == "reload":
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+        active_dm = _get_active_doohmain_url()
+        if active_dm:
+            threading.Thread(target=_resolve_doohmain_state_sync, args=(active_dm, True), daemon=True).start()
         if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
-            m_url = str(PLAYER_STATE["manual_url"])
-            if _doohmain_base_url(m_url):
-                threading.Thread(target=_resolve_doohmain_direct_url_sync, args=(m_url, True), daemon=True).start()
-            _snapshot_web_url_async(m_url, force=True)
+            _snapshot_web_url_async(str(PLAYER_STATE["manual_url"]), force=True)
     elif act == "set_mode" and body.mode:
         PLAYER_STATE["mode"] = body.mode
         PAIRING_STATE["pairing_required"] = (body.mode == "pairing")
@@ -1414,8 +1691,11 @@ def player_current(request: Request, advance: bool = False):
         wifi = _get_wifi_status_fast()
         online_now = bool(wifi.get("online", False))
         raw_url = str(PLAYER_STATE["manual_url"])
+        dm_st = _get_doohmain_state(raw_url, online_now)
+        dm_vids = list(dm_st.get("video_paths") or [])
         play_url, is_offline_cached = _resolve_web_play_url(raw_url, online_now)
         cache_meta = _get_web_cache_meta(raw_url)
+        embed_out = "mpv_native" if dm_vids else ("iframe" if is_offline_cached else ("chromium_native" if (play_url != raw_url and "/play/player.html?" in play_url) else PLAYER_STATE.get("manual_embed_mode", "iframe")))
         payload = {
             "pairing_required": False,
             "fallback": is_offline_cached,
@@ -1429,14 +1709,15 @@ def player_current(request: Request, advance: bool = False):
                 "type": "widget" if raw_url.startswith("/widgets/") else "web",
                 "play_url": play_url,
                 "source_url": raw_url,
-                "embed_mode": "iframe" if is_offline_cached else ("chromium_native" if (play_url != raw_url and "/play/player.html?" in play_url) else PLAYER_STATE.get("manual_embed_mode", "iframe")),
+                "embed_mode": embed_out,
+                "mpv_paths": dm_vids,
                 "offline_cached": is_offline_cached,
                 "web_cache": cache_meta,
                 "duration_sec": 0,
                 "muted": PLAYER_STATE.get("muted", True),
             },
             "next_item": None,
-            "local_path": "",
+            "local_path": dm_vids[0] if dm_vids else "",
             "display": _display_public(),
         }
         return _etag_json_response(request, payload) if not advance else JSONResponse(payload)
@@ -1474,12 +1755,18 @@ def player_current(request: Request, advance: bool = False):
     if item.get("type") == "web":
         raw_url = str(item.get("source_url") or item.get("play_url") or "")
         if raw_url and not raw_url.startswith("/widgets/"):
+            dm_st = _get_doohmain_state(raw_url, online_now)
+            dm_vids = list(dm_st.get("video_paths") or [])
             play_url, is_offline_cached = _resolve_web_play_url(raw_url, online_now)
             item["source_url"] = raw_url
             item["play_url"] = play_url
             item["offline_cached"] = is_offline_cached
             item["web_cache"] = _get_web_cache_meta(raw_url)
-            if is_offline_cached:
+            if dm_vids:
+                item["embed_mode"] = "mpv_native"
+                item["mpv_paths"] = dm_vids
+                item["local_path"] = dm_vids[0]
+            elif is_offline_cached:
                 item["embed_mode"] = "iframe"
             elif play_url != raw_url and "/play/player.html?" in play_url:
                 item["embed_mode"] = "chromium_native"
