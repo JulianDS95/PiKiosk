@@ -1211,11 +1211,26 @@ def player_state(request: Request):
     online_now = bool(wifi.get("online", False))
     cached_web_url = ""
     resolved_url = ""
-    if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
-        resolved_u, is_off = _resolve_web_play_url(str(PLAYER_STATE["manual_url"]), online_now)
+    native_url = ""
+    if not PAIRING_STATE["pairing_required"] and PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
+        raw_m = str(PLAYER_STATE["manual_url"])
+        resolved_u, is_off = _resolve_web_play_url(raw_m, online_now)
         resolved_url = resolved_u
         if is_off:
             cached_web_url = resolved_u
+        elif resolved_u != raw_m and "/play/player.html?" in resolved_u:
+            native_url = resolved_u
+    elif not PAIRING_STATE["pairing_required"] and PLAYER_STATE.get("mode") == "schedule" and pl:
+        cur_it = pl[PLAYLIST_CURSOR["index"] % len(pl)]
+        if cur_it.get("type") == "web":
+            raw_s = str(cur_it.get("source_url") or cur_it.get("play_url") or "")
+            if raw_s and not raw_s.startswith("/widgets/"):
+                resolved_u, is_off = _resolve_web_play_url(raw_s, online_now)
+                resolved_url = resolved_u
+                if is_off:
+                    cached_web_url = resolved_u
+                elif resolved_u != raw_s and "/play/player.html?" in resolved_u:
+                    native_url = resolved_u
     payload = {
         **PLAYER_STATE,
         "pairing_required": PAIRING_STATE["pairing_required"],
@@ -1223,6 +1238,7 @@ def player_state(request: Request):
         "online": online_now,
         "cached_web_url": cached_web_url,
         "resolved_url": resolved_url,
+        "native_url": native_url,
         "all_local_videos": all_local_videos,
         "all_local_images": all_local_images,
         "image_duration_sec": max(3, img_dur),
@@ -1320,12 +1336,19 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         resolved_mode = body.embed_mode
         if url.startswith("/widgets/"):
             resolved_mode = "iframe"
+        elif direct_url != url and "/play/player.html?" in direct_url:
+            # player.js de Doohmain accede a window.parent; debe abrirse en Chromium nativo (sin iframe cross-origin)
+            resolved_mode = "chromium_native"
+            probe_info = {
+                "ok": True,
+                "embed_mode": "chromium_native",
+                "iframe_blocked": True,
+                "direct_url": direct_url,
+                "reason": "Escena única optimizada en modo nativo (sin parpadeo negro ni bloqueo de iframe).",
+            }
         elif resolved_mode != "chromium_native":
             probe_info = await _probe_url_headers(direct_url)
             resolved_mode = probe_info["embed_mode"]
-            if direct_url != url and isinstance(probe_info, dict):
-                probe_info["direct_url"] = direct_url
-                probe_info["reason"] = f"Escena única detectada (sin parpadeo negro). {probe_info.get('reason', '')}".strip()
 
         PLAYER_STATE["manual_url"] = url
         PLAYER_STATE["manual_title"] = title
@@ -1406,7 +1429,7 @@ def player_current(request: Request, advance: bool = False):
                 "type": "widget" if raw_url.startswith("/widgets/") else "web",
                 "play_url": play_url,
                 "source_url": raw_url,
-                "embed_mode": "iframe" if is_offline_cached else PLAYER_STATE.get("manual_embed_mode", "iframe"),
+                "embed_mode": "iframe" if is_offline_cached else ("chromium_native" if (play_url != raw_url and "/play/player.html?" in play_url) else PLAYER_STATE.get("manual_embed_mode", "iframe")),
                 "offline_cached": is_offline_cached,
                 "web_cache": cache_meta,
                 "duration_sec": 0,
@@ -1445,12 +1468,26 @@ def player_current(request: Request, advance: bool = False):
 
     idx = PLAYLIST_CURSOR["index"] % len(playlist)
     nxt = (idx + 1) % len(playlist)
+    online_now = bool(wifi.get("online", False))
     item = {**playlist[idx], "muted": PLAYER_STATE.get("muted", True)}
+    is_offline_cached = False
+    if item.get("type") == "web":
+        raw_url = str(item.get("source_url") or item.get("play_url") or "")
+        if raw_url and not raw_url.startswith("/widgets/"):
+            play_url, is_offline_cached = _resolve_web_play_url(raw_url, online_now)
+            item["source_url"] = raw_url
+            item["play_url"] = play_url
+            item["offline_cached"] = is_offline_cached
+            item["web_cache"] = _get_web_cache_meta(raw_url)
+            if is_offline_cached:
+                item["embed_mode"] = "iframe"
+            elif play_url != raw_url and "/play/player.html?" in play_url:
+                item["embed_mode"] = "chromium_native"
     cache.touch(item["id"])
     payload = {
         "pairing_required": False,
-        "fallback": False,
-        "online": bool(wifi.get("online", False)),
+        "fallback": is_offline_cached,
+        "online": online_now,
         "playlist_length": len(playlist),
         "index": idx,
         "control": PLAYER_STATE,

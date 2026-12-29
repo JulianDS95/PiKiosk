@@ -521,6 +521,8 @@ API_SCALE=""
 API_ROT_MODE="auto"
 CACHED_WEB_URL=""
 RESOLVED_URL=""
+NATIVE_URL=""
+NATIVE_ROT_SIG=""
 STATE_MEDIA_LINES=""
 STATE_VIDEO_LINES=""
 
@@ -543,6 +545,7 @@ while true; do
       "MANUAL_URL=" + ((.manual_url // "") | tostring | @sh),
       "CACHED_WEB_URL=" + ((.cached_web_url // "") | tostring | @sh),
       "RESOLVED_URL=" + ((.resolved_url // "") | tostring | @sh),
+      "NATIVE_URL=" + ((.native_url // "") | tostring | @sh),
       "EMBED_MODE=" + ((.manual_embed_mode // "iframe") | tostring | @sh),
       "RELOAD_SEQ=" + ((.reload_seq // 0) | tostring | @sh),
       "ONLINE=" + ((if .online == true then "true" else "false" end) | @sh),
@@ -685,7 +688,10 @@ while true; do
 
   TARGET_URL="${LOCAL_SCREEN}"
   IS_NATIVE="0"
-  if [[ "${PAIRING_REQ}" != "true" && "${MODE}" == "url" && -n "${MANUAL_URL}" && "${MANUAL_URL}" != /widgets/* && "${EMBED_MODE}" == "chromium_native" ]]; then
+  if [[ "${PAIRING_REQ}" != "true" && -n "${NATIVE_URL}" && "${ONLINE}" == "true" ]]; then
+    TARGET_URL="${NATIVE_URL}"
+    IS_NATIVE="1"
+  elif [[ "${PAIRING_REQ}" != "true" && "${MODE}" == "url" && -n "${MANUAL_URL}" && "${MANUAL_URL}" != /widgets/* && "${EMBED_MODE}" == "chromium_native" ]]; then
     if [[ "${ONLINE}" == "false" && -n "${CACHED_WEB_URL}" ]]; then
       echo "[*] Sin Internet; usando snapshot offline en caché (${CACHED_WEB_URL})."
       TARGET_URL="${LOCAL_SCREEN}"
@@ -696,8 +702,16 @@ while true; do
     fi
   fi
 
-  # En modo nativo reiniciamos si cambia URL, reload_seq o si vuelve Internet (offline -> online)
+  # En modo nativo Chromium no aplica rotación CSS: rotar salida por hardware (wlr-randr/xrandr)
   if [[ "${IS_NATIVE}" == "1" ]]; then
+    if [[ "${CURRENT_ROT}" != "0" && "${HW_ROTATED}" != "true" ]]; then
+      TRY_SIG="${CURRENT_ROT}|${CURRENT_SCALE}"
+      if [[ "${TRY_SIG}" != "${NATIVE_ROT_SIG}" ]]; then
+        NATIVE_ROT_SIG="${TRY_SIG}"
+        echo "[*] Modo nativo con rotación ${CURRENT_ROT}°: aplicando rotación por hardware."
+        apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}" "hardware"
+      fi
+    fi
     NET_RECOVER=""
     if [[ "${LAST_ONLINE}" == "false" && "${ONLINE}" == "true" ]]; then
       NET_RECOVER="|netup-$(date +%s)"
@@ -705,6 +719,10 @@ while true; do
     fi
     DESIRED_KEY="native|${TARGET_URL}|${RELOAD_SEQ}${NET_RECOVER}"
   else
+    if [[ "${ACTIVE_IS_NATIVE}" == "1" ]]; then
+      NATIVE_ROT_SIG=""
+      apply_output_rotation "${CURRENT_ROT}" "${CURRENT_SCALE}" "${CURRENT_ROT_MODE}"
+    fi
     DESIRED_KEY="local|${TARGET_URL}"
   fi
 
