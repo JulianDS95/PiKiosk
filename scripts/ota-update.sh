@@ -178,6 +178,16 @@ git_safe reset --hard "${TARGET_COMMIT}" >/dev/null
 git_safe clean -fd backend frontend scripts config >/dev/null 2>&1 || true
 sync_files
 
+if [[ -x "${APP_DIR}/scripts/detect-hw.sh" ]]; then
+  NEW_HW="$(mktemp)"
+  if "${APP_DIR}/scripts/detect-hw.sh" > "${NEW_HW}" 2>/dev/null && jq -e '.family' "${NEW_HW}" >/dev/null 2>&1; then
+    mv "${NEW_HW}" "${ETC_DIR}/hw-profile.json"
+    chmod 644 "${ETC_DIR}/hw-profile.json" 2>/dev/null || true
+  else
+    rm -f "${NEW_HW}"
+  fi
+fi
+
 NEW_REQ_HASH="$(sha256sum "${APP_DIR}/backend/requirements.txt" 2>/dev/null | awk '{print $1}' || echo "")"
 if [[ "${NEW_REQ_HASH}" != "${PREV_REQ_HASH}" && -x "${APP_DIR}/venv/bin/pip" ]]; then
   "${APP_DIR}/venv/bin/pip" install -r "${APP_DIR}/backend/requirements.txt" -q >/dev/null 2>&1 || true

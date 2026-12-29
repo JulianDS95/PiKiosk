@@ -206,6 +206,16 @@ start_chromium_bg() {
   write_clean_chromium_prefs "${prefs}"
   rm -f "${TMP_PROFILE}/SingletonLock" "${TMP_PROFILE}/SingletonSocket" "${TMP_PROFILE}/SingletonCookie" 2>/dev/null || true
 
+  local extra_flags="${CHROMIUM_EXTRA}"
+  local hw_family
+  hw_family="$(jq -r '.family // ""' "${HW_PROFILE}" 2>/dev/null || echo "")"
+  if [[ "${hw_family}" == "pi3" ]]; then
+    # En Pi 3B+ / Trixie, --enable-low-end-device-mode + GMB/V4L2 video planes causan parpadeo negro al loopear <video>
+    extra_flags="$(echo "${extra_flags}" | sed 's/--enable-low-end-device-mode//g')"
+    [[ "${extra_flags}" != *"--disable-gpu-memory-buffer-video-frames"* ]] && extra_flags="${extra_flags} --disable-gpu-memory-buffer-video-frames"
+    [[ "${extra_flags}" != *"--disable-accelerated-video-decode"* ]] && extra_flags="${extra_flags} --disable-accelerated-video-decode"
+  fi
+
   echo "[*] Abriendo en Chromium kiosco: ${url}"
   # shellcheck disable=SC2086
   XCURSOR_THEME="pikiosk-hidden" XCURSOR_PATH="/usr/share/icons:${USER_HOME}/.icons" XCURSOR_SIZE=1 \
@@ -213,6 +223,7 @@ start_chromium_bg() {
     --user-data-dir="${TMP_PROFILE}" \
     --disk-cache-dir="/dev/shm/rpi-kiosk-webcache-${USER_UID}" \
     --disk-cache-size=67108864 \
+    --media-cache-size=67108864 \
     --lang=es --accept-lang=es-AR,es \
     --noerrdialogs --disable-infobars --disable-session-crashed-bubble --disable-restore-session-state \
     --disable-features=Translate,TranslateUI,OptimizationHints,MediaRouter,InfiniteSessionRestore,AutofillServerCommunication,PrivacySandboxSettings4,PushMessaging \
@@ -220,9 +231,10 @@ start_chromium_bg() {
     --disable-popup-blocking --disable-sync --disable-default-apps --disable-component-update --disable-extensions \
     --suppress-message-center-popups --simulate-outdated-no-au="Tue, 31 Dec 2099 23:59:59 GMT" \
     --overscroll-history-navigation=0 --disable-pinch \
+    --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows \
     --no-first-run --no-default-browser-check --check-for-update-interval=31536000 \
     --password-store=basic --autoplay-policy=no-user-gesture-required ${mute_flag} \
-    ${wayland_flags} ${CHROMIUM_EXTRA} &
+    ${wayland_flags} ${extra_flags} &
   CHROME_PID=$!
 }
 
