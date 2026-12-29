@@ -207,19 +207,25 @@ start_chromium_bg() {
   rm -f "${TMP_PROFILE}/SingletonLock" "${TMP_PROFILE}/SingletonSocket" "${TMP_PROFILE}/SingletonCookie" 2>/dev/null || true
 
   local extra_flags="${CHROMIUM_EXTRA}"
+  local chrome_exec="${CHROME_BIN}"
   local hw_family
   hw_family="$(jq -r '.family // ""' "${HW_PROFILE}" 2>/dev/null || echo "")"
-  if [[ "${hw_family}" == "pi3" ]]; then
-    # En Pi 3B+ / Trixie, --enable-low-end-device-mode + GMB/V4L2 video planes causan parpadeo negro al loopear <video>
-    extra_flags="$(echo "${extra_flags}" | sed 's/--enable-low-end-device-mode//g')"
+  if [[ "${hw_family}" == "pi3" || "${hw_family}" == "pi2" || "${hw_family}" == "zero2w" ]]; then
+    # Omitir el wrapper /usr/bin/chromium de RPi OS que inyecta --enable-gpu-rasterization --use-angle=gles --force-renderer-accessibility
+    if [[ -x /usr/lib/chromium/chromium ]]; then
+      chrome_exec="/usr/lib/chromium/chromium"
+    fi
+    # En Pi 3B+ / Trixie (VideoCore IV), --enable-gpu-rasterization + --enable-low-end-device-mode + GMB/V4L2 causan pantallazos negros
+    extra_flags="$(echo "${extra_flags}" | sed 's/--enable-low-end-device-mode//g; s/--enable-gpu-rasterization//g')"
+    [[ "${extra_flags}" != *"--disable-gpu-rasterization"* ]] && extra_flags="${extra_flags} --disable-gpu-rasterization"
     [[ "${extra_flags}" != *"--disable-gpu-memory-buffer-video-frames"* ]] && extra_flags="${extra_flags} --disable-gpu-memory-buffer-video-frames"
     [[ "${extra_flags}" != *"--disable-accelerated-video-decode"* ]] && extra_flags="${extra_flags} --disable-accelerated-video-decode"
   fi
 
-  echo "[*] Abriendo en Chromium kiosco: ${url}"
+  echo "[*] Abriendo en Chromium kiosco (${chrome_exec}): ${url}"
   # shellcheck disable=SC2086
   XCURSOR_THEME="pikiosk-hidden" XCURSOR_PATH="/usr/share/icons:${USER_HOME}/.icons" XCURSOR_SIZE=1 \
-  "${CHROME_BIN}" --kiosk "${url}" \
+  "${chrome_exec}" --kiosk "${url}" \
     --user-data-dir="${TMP_PROFILE}" \
     --disk-cache-dir="/dev/shm/rpi-kiosk-webcache-${USER_UID}" \
     --disk-cache-size=67108864 \

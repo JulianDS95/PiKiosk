@@ -51,7 +51,7 @@ case "${FAMILY}" in
     MPV_HWDEC="v4l2m2m-copy"
     MAX_RES="1920x1080"
     CACHE_REC_MB=1536
-    CHROMIUM_EXTRA="--disable-gpu-memory-buffer-video-frames --disable-accelerated-video-decode --js-flags=--max-old-space-size=384"
+    CHROMIUM_EXTRA="--disable-gpu-rasterization --disable-gpu-memory-buffer-video-frames --disable-accelerated-video-decode --js-flags=--max-old-space-size=384"
     ;;
   pi4)
     VIDEO_BACKEND="hybrid"
