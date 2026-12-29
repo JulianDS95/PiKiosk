@@ -19,7 +19,8 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+import asyncio
+from urllib.parse import urlencode, urljoin, urlparse
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -640,6 +641,127 @@ def _snapshot_web_url_async(url: str, force: bool = False) -> bool:
     return True
 
 
+_DOOHMAIN_PATH_RE = re.compile(r"^(/webplayer/[A-Za-z0-9_-]+)(?:/(?:webplayer\.html|play/play\.html)?)?/?$")
+_DOOHMAIN_SCENES_START_RE = re.compile(r"var\s+scenes\s*=\s*")
+_DOOHMAIN_FOLDER_RE = re.compile(r"var\s+folder\s*=\s*['\"]([^'\"]+)['\"]\s*;")
+_DOOHMAIN_CACHE: dict[str, dict] = {}
+_DOOHMAIN_INFLIGHT: set[str] = set()
+_DOOHMAIN_LOCK = threading.Lock()
+_DOOHMAIN_TTL_SEC = 300
+
+
+def _doohmain_base_url(raw_url: str) -> str:
+    try:
+        parsed = urlparse(raw_url)
+    except Exception:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    m = _DOOHMAIN_PATH_RE.match(parsed.path or "")
+    if not m:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}{m.group(1)}"
+
+
+def _fetch_doohmain_direct_url(raw_url: str) -> str:
+    base = _doohmain_base_url(raw_url)
+    if not base or not _is_safe_web_url(base):
+        return raw_url
+    play_url = f"{base}/play/play.html"
+    try:
+        with httpx.Client(follow_redirects=True, timeout=4.0, verify=False) as client:
+            resp = client.get(play_url, headers={"User-Agent": "PiKiosk/1.0"})
+        if resp.status_code != 200 or not resp.text:
+            return raw_url
+        html = resp.text
+        fm = _DOOHMAIN_FOLDER_RE.search(html)
+        sm = _DOOHMAIN_SCENES_START_RE.search(html)
+        if not fm or not sm:
+            return raw_url
+        folder = fm.group(1).strip()
+        if not folder or not re.match(r"^[A-Za-z0-9_.-]+$", folder):
+            return raw_url
+        scenes_obj, _ = json.JSONDecoder().raw_decode(html, sm.end())
+        if not isinstance(scenes_obj, dict):
+            return raw_url
+        active_scenes = []
+        for k, v in scenes_obj.items():
+            if not str(k).isdigit() or not isinstance(v, dict):
+                continue
+            if str(v.get("deleted", "0")) == "1":
+                continue
+            if not str(v.get("id", "")).strip():
+                continue
+            active_scenes.append(v)
+        # Solo optimizamos cuando hay exactamente 1 escena activa en loop
+        if len(active_scenes) != 1:
+            return raw_url
+        sc = active_scenes[0]
+        qs = urlencode({
+            "ord": str(sc.get("ord", 0)),
+            "id": str(sc.get("id", "")),
+            "folder": folder,
+            "type": str(sc.get("type", "scenes") or "scenes"),
+        })
+        direct = f"{base}/play/player.html?{qs}"
+        if not _is_safe_web_url(direct):
+            return raw_url
+        return direct
+    except Exception as exc:
+        logger.log("WARN", "player", f"No se pudo optimizar webplayer Doohmain: {exc}")
+        return raw_url
+
+
+def _resolve_doohmain_direct_url_sync(raw_url: str, force: bool = False) -> str:
+    if not _doohmain_base_url(raw_url):
+        return raw_url
+    now = time.time()
+    with _DOOHMAIN_LOCK:
+        cached = _DOOHMAIN_CACHE.get(raw_url)
+        if not force and cached and (now - cached["ts"]) < _DOOHMAIN_TTL_SEC:
+            return str(cached["url"])
+    direct = _fetch_doohmain_direct_url(raw_url)
+    with _DOOHMAIN_LOCK:
+        _DOOHMAIN_CACHE[raw_url] = {"url": direct, "ts": now}
+    if direct != raw_url:
+        logger.log("INFO", "player", f"Webplayer de escena única detectado; URL directa sin parpadeo: {direct}")
+    return direct
+
+
+def _get_doohmain_direct_url(raw_url: str, online: bool) -> str:
+    if not _doohmain_base_url(raw_url):
+        return raw_url
+    now = time.time()
+    need_refresh = False
+    resolved = raw_url
+    with _DOOHMAIN_LOCK:
+        cached = _DOOHMAIN_CACHE.get(raw_url)
+        if cached:
+            resolved = str(cached["url"])
+            need_refresh = online and (now - cached["ts"]) >= _DOOHMAIN_TTL_SEC
+        else:
+            need_refresh = online
+        if need_refresh and raw_url not in _DOOHMAIN_INFLIGHT:
+            _DOOHMAIN_INFLIGHT.add(raw_url)
+        else:
+            need_refresh = False
+
+    if need_refresh:
+        def _job() -> None:
+            try:
+                direct = _fetch_doohmain_direct_url(raw_url)
+                with _DOOHMAIN_LOCK:
+                    _DOOHMAIN_CACHE[raw_url] = {"url": direct, "ts": time.time()}
+                if direct != raw_url:
+                    logger.log("INFO", "player", f"Webplayer de escena única detectado; URL directa sin parpadeo: {direct}")
+            finally:
+                with _DOOHMAIN_LOCK:
+                    _DOOHMAIN_INFLIGHT.discard(raw_url)
+
+        threading.Thread(target=_job, daemon=True).start()
+    return resolved
+
+
 def _resolve_web_play_url(url: str, online: bool) -> tuple[str, bool]:
     if not url or url.startswith("/widgets/"):
         return url, False
@@ -647,7 +769,7 @@ def _resolve_web_play_url(url: str, online: bool) -> tuple[str, bool]:
     if online:
         if not meta or (time.time() - float(meta.get("cached_at", 0) or 0)) >= _WEB_CACHE_TTL_SEC:
             _snapshot_web_url_async(url, force=False)
-        return url, False
+        return _get_doohmain_direct_url(url, True), False
     if meta:
         return str(meta["local_url"]), True
     return url, False
@@ -1088,8 +1210,10 @@ def player_state(request: Request):
     pairing = _build_pairing_info(wifi)
     online_now = bool(wifi.get("online", False))
     cached_web_url = ""
+    resolved_url = ""
     if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
         resolved_u, is_off = _resolve_web_play_url(str(PLAYER_STATE["manual_url"]), online_now)
+        resolved_url = resolved_u
         if is_off:
             cached_web_url = resolved_u
     payload = {
@@ -1098,6 +1222,7 @@ def player_state(request: Request):
         "cursor": PLAYLIST_CURSOR["index"],
         "online": online_now,
         "cached_web_url": cached_web_url,
+        "resolved_url": resolved_url,
         "all_local_videos": all_local_videos,
         "all_local_images": all_local_images,
         "image_duration_sec": max(3, img_dur),
@@ -1137,7 +1262,10 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
     elif act == "reload":
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
         if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
-            _snapshot_web_url_async(str(PLAYER_STATE["manual_url"]), force=True)
+            m_url = str(PLAYER_STATE["manual_url"])
+            if _doohmain_base_url(m_url):
+                threading.Thread(target=_resolve_doohmain_direct_url_sync, args=(m_url, True), daemon=True).start()
+            _snapshot_web_url_async(m_url, force=True)
     elif act == "set_mode" and body.mode:
         PLAYER_STATE["mode"] = body.mode
         PAIRING_STATE["pairing_required"] = (body.mode == "pairing")
@@ -1159,6 +1287,8 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
             PAIRING_STATE["pairing_required"] = False
             PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
             _snapshot_web_url_async(target["source_url"], force=False)
+            if _doohmain_base_url(target["source_url"]):
+                threading.Thread(target=_resolve_doohmain_direct_url_sync, args=(target["source_url"], True), daemon=True).start()
         else:
             base_rule = bundle["schedules"][0]
             if body.asset_id not in base_rule.get("asset_ids", []):
@@ -1186,12 +1316,16 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
             url = "https://" + url
         title = (body.title or url).strip()
 
+        direct_url = await asyncio.to_thread(_resolve_doohmain_direct_url_sync, url, True) if _doohmain_base_url(url) else url
         resolved_mode = body.embed_mode
         if url.startswith("/widgets/"):
             resolved_mode = "iframe"
         elif resolved_mode != "chromium_native":
-            probe_info = await _probe_url_headers(url)
+            probe_info = await _probe_url_headers(direct_url)
             resolved_mode = probe_info["embed_mode"]
+            if direct_url != url and isinstance(probe_info, dict):
+                probe_info["direct_url"] = direct_url
+                probe_info["reason"] = f"Escena única detectada (sin parpadeo negro). {probe_info.get('reason', '')}".strip()
 
         PLAYER_STATE["manual_url"] = url
         PLAYER_STATE["manual_title"] = title

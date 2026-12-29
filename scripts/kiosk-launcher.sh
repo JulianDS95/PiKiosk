@@ -520,6 +520,7 @@ API_ROT=""
 API_SCALE=""
 API_ROT_MODE="auto"
 CACHED_WEB_URL=""
+RESOLVED_URL=""
 STATE_MEDIA_LINES=""
 STATE_VIDEO_LINES=""
 
@@ -541,6 +542,7 @@ while true; do
       "MUTED=" + ((if .muted == false then "false" else "true" end) | @sh),
       "MANUAL_URL=" + ((.manual_url // "") | tostring | @sh),
       "CACHED_WEB_URL=" + ((.cached_web_url // "") | tostring | @sh),
+      "RESOLVED_URL=" + ((.resolved_url // "") | tostring | @sh),
       "EMBED_MODE=" + ((.manual_embed_mode // "iframe") | tostring | @sh),
       "RELOAD_SEQ=" + ((.reload_seq // 0) | tostring | @sh),
       "ONLINE=" + ((if .online == true then "true" else "false" end) | @sh),
@@ -689,7 +691,7 @@ while true; do
       TARGET_URL="${LOCAL_SCREEN}"
       IS_NATIVE="0"
     else
-      TARGET_URL="${MANUAL_URL}"
+      TARGET_URL="${RESOLVED_URL:-${MANUAL_URL}}"
       IS_NATIVE="1"
     fi
   fi

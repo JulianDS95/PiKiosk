@@ -214,6 +214,17 @@ if [[ -f /etc/sudoers.d/rpi-kiosk ]] && ! grep -q 'systemctl start --no-block rp
   echo 'kiosk ALL=(root) NOPASSWD: /usr/bin/systemctl start rpi-kiosk-ota.service' >> /etc/sudoers.d/rpi-kiosk
 fi
 
+stop_stale_display() {
+  # Detiene el servicio systemd y cualquier instancia huérfana iniciada por autostart de escritorio
+  systemctl stop rpi-kiosk-display.service 2>/dev/null || true
+  pkill -TERM -f '/opt/rpi-kiosk/scripts/kiosk-launcher\.sh' 2>/dev/null || true
+  pkill -TERM -f 'rpi-kiosk-chromium-' 2>/dev/null || true
+  sleep 1
+  pkill -KILL -f '/opt/rpi-kiosk/scripts/kiosk-launcher\.sh' 2>/dev/null || true
+  pkill -KILL -f 'rpi-kiosk-chromium-' 2>/dev/null || true
+}
+
+stop_stale_display
 rm -rf /dev/shm/rpi-kiosk-webcache* 2>/dev/null || true
 systemctl restart rpi-kiosk-api.service rpi-kiosk-display.service
 
@@ -235,6 +246,7 @@ else
   if [[ -n "${PREV_COMMIT}" ]]; then
     git_safe reset --hard "${PREV_COMMIT}" >/dev/null 2>&1 || true
     sync_files
+    stop_stale_display
     systemctl restart rpi-kiosk-api.service rpi-kiosk-display.service 2>/dev/null || true
   fi
   write_status false false "${PREV_COMMIT:0:7}" "Rollback aplicado tras fallo de healthcheck" false
