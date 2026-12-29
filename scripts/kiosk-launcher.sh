@@ -29,6 +29,16 @@ AUDIO_AUTOPLAY="$(jq -r '.hardware.audio_autoplay // false' "${CONFIG}" 2>/dev/n
 DISPLAY_SERVER="$(jq -r '.display_server // "x11"' "${HW_PROFILE}" 2>/dev/null || echo "x11")"
 [[ "${DISPLAY_OVERRIDE}" != "auto" ]] && DISPLAY_SERVER="${DISPLAY_OVERRIDE}"
 MPV_HWDEC="$(jq -r '.mpv_hwdec // "auto-safe"' "${HW_PROFILE}" 2>/dev/null || echo "auto-safe")"
+RAM_MB="$(jq -r '.ram_mb // 1024' "${HW_PROFILE}" 2>/dev/null || echo "1024")"
+MPV_DEMUX_BUF="32MiB"
+if [[ "${RAM_MB}" =~ ^[0-9]+$ ]]; then
+  if [[ "${RAM_MB}" -le 600 ]]; then
+    MPV_DEMUX_BUF="16MiB"
+  elif [[ "${RAM_MB}" -gt 1400 ]]; then
+    MPV_DEMUX_BUF="64MiB"
+  fi
+fi
+ROT_CACHE_DIR="/var/lib/rpi-kiosk/cache/rot"
 CHROMIUM_EXTRA="$(jq -r '.chromium_extra // ""' "${HW_PROFILE}" 2>/dev/null || echo "")"
 
 HAS_NEON="$(jq -r 'if .has_neon == null then true else .has_neon end' "${HW_PROFILE}" 2>/dev/null || echo "true")"
@@ -274,7 +284,10 @@ apply_output_rotation() {
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^HDMI/ {print $1; exit}')"
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/^[^[:space:]]/ {print $1; exit}')"
     target_out="${out:-HDMI-A-1}"
-    if wlr-randr --output "${target_out}" --transform "${tf}" --scale "${scale}" >/dev/null 2>&1 \
+    actual="$(echo "${raw}" | awk -v t="${target_out}" '/^[^[:space:]]/{in_t=($1==t)} in_t && /Transform:/{print tolower($2); exit}' || true)"
+    if [[ "${actual}" == "${tf}" ]]; then
+      HW_ROTATED="true"
+    elif wlr-randr --output "${target_out}" --transform "${tf}" --scale "${scale}" >/dev/null 2>&1 \
        || wlr-randr --output "${target_out}" --transform "${tf}" >/dev/null 2>&1; then
       sleep 0.35
       actual="$(wlr-randr 2>/dev/null | awk -v t="${target_out}" '/^[^[:space:]]/{in_t=($1==t)} in_t && /Transform:/{print tolower($2); exit}' || true)"
@@ -290,7 +303,12 @@ apply_output_rotation() {
     out="$(echo "${raw}" | awk '/^HDMI.* connected/ {print $1; exit}')"
     [[ -z "${out}" ]] && out="$(echo "${raw}" | awk '/ connected/ {print $1; exit}')"
     target_out="${out:-HDMI-1}"
-    if xrandr --output "${target_out}" --rotate "${tf}" >/dev/null 2>&1; then
+    line="$(echo "${raw}" | awk -v t="${target_out}" '$1==t && $2=="connected"{print; exit}' || true)"
+    if [[ "${tf}" == "normal" ]] && ! echo "${line}" | grep -qE '[[:space:]](left|right|inverted)[[:space:]]*\('; then
+      HW_ROTATED="true"
+    elif [[ "${tf}" != "normal" ]] && echo "${line}" | grep -qE "[[:space:]]${tf}[[:space:]]*\("; then
+      HW_ROTATED="true"
+    elif xrandr --output "${target_out}" --rotate "${tf}" >/dev/null 2>&1; then
       sleep 0.25
       line="$(xrandr --query 2>/dev/null | awk -v t="${target_out}" '$1==t && $2=="connected"{print; exit}' || true)"
       if [[ "${tf}" == "normal" ]]; then
@@ -371,29 +389,38 @@ start_image_bg() {
     local loop_flag="--loop-playlist=inf"
     [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
     "${MPV_BIN}" ${vo_flag} ${rot_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
-      --cursor-autohide=always --image-display-duration="${delay}" ${loop_flag} "$@" &
+      --cursor-autohide=always --background-color=#0f172a --force-window=immediate \
+      --panscan=0 --keepaspect=yes --framedrop=vo \
+      --cache=yes --demuxer-max-bytes="${MPV_DEMUX_BUF}" --demuxer-max-back-bytes="${MPV_DEMUX_BUF}" \
+      --demuxer-seekable-cache=yes --prefetch-playlist=yes \
+      --image-display-duration="${delay}" ${loop_flag} "$@" &
     CHROME_PID=$!
   fi
 }
 
 start_mpv_bg() {
   local muted="$1"
-  shift
-  local vo_flag=""
+  local pre_rotated="$2"
+  shift 2
+  local vo_flag="--vo=gpu"
   local rot_flag=""
   [[ "${DISPLAY_SERVER}" == "drm" ]] && vo_flag="--vo=drm"
-  if [[ "${HW_ROTATED}" != "true" && "${CURRENT_ROT}" != "0" ]]; then
+  if [[ "${pre_rotated}" != "1" && "${HW_ROTATED}" != "true" && "${CURRENT_ROT}" != "0" ]]; then
     rot_flag="--video-rotate=${CURRENT_ROT}"
   fi
   local mpv_mute="--mute=yes"
   [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
   local loop_flag="--loop-playlist=inf"
   [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
-  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED})"
+  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED}, prerot=${pre_rotated}, buf=${MPV_DEMUX_BUF})"
   "${MPV_BIN}" ${vo_flag} ${rot_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
     --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
-    ${loop_flag} --gapless-audio=yes \
-    --keep-open=no --image-display-duration=12 "$@" &
+    --background-color=#0f172a --force-window=immediate \
+    --panscan=0 --keepaspect=yes --framedrop=vo \
+    --cache=yes --demuxer-max-bytes="${MPV_DEMUX_BUF}" --demuxer-max-back-bytes="${MPV_DEMUX_BUF}" \
+    --demuxer-readahead-secs=15 --demuxer-seekable-cache=yes \
+    --prefetch-playlist=yes --gapless-audio=yes --audio-stream-silence=yes \
+    ${loop_flag} --keep-open=no --image-display-duration=12 "$@" &
   CHROME_PID=$!
 }
 
@@ -517,7 +544,7 @@ while true; do
           if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
             stop_child
             ACTIVE_KEY="${DESIRED_KEY}"
-            start_mpv_bg "${MUTED}" "${MEDIA_LIST[@]}"
+            start_mpv_bg "${MUTED}" "0" "${MEDIA_LIST[@]}"
           fi
         fi
         sleep "${POLL_SLEEP}"
@@ -545,13 +572,33 @@ while true; do
      [[ "${ALL_LOCAL_VIDEOS}" == "true" || "${PLAYBACK_MODE}" == "native_mpv" ]]; then
     mapfile -t VIDEO_LIST < <(printf '%s\n' "${STATE_VIDEO_LINES}" | while IFS= read -r p; do [[ -n "$p" && -f "$p" ]] && echo "$p"; done)
     if [[ "${#VIDEO_LIST[@]}" -gt 0 ]]; then
-      LIST_SIG="$(printf '%s|' "${VIDEO_LIST[@]}")"
-      DESIRED_KEY="mpv|${MUTED}|${CURRENT_ROT}|${HW_ROTATED}|${RELOAD_SEQ}|${LIST_SIG}"
+      # Si estamos en fallback software y ya existen copias pre-rotadas en caché, usarlas para 0% CPU de rotación
+      PLAY_LIST=("${VIDEO_LIST[@]}")
+      PRE_ROTATED="0"
+      if [[ "${HW_ROTATED}" != "true" && "${CURRENT_ROT}" != "0" && -d "${ROT_CACHE_DIR}" ]]; then
+        BAKED_LIST=()
+        ALL_BAKED="true"
+        for vp in "${VIDEO_LIST[@]}"; do
+          bp="${ROT_CACHE_DIR}/r${CURRENT_ROT}_$(basename "${vp}")"
+          if [[ -s "${bp}" && "${bp}" -nt "${vp}" ]]; then
+            BAKED_LIST+=("${bp}")
+          else
+            ALL_BAKED="false"
+            break
+          fi
+        done
+        if [[ "${ALL_BAKED}" == "true" && "${#BAKED_LIST[@]}" -eq "${#VIDEO_LIST[@]}" ]]; then
+          PLAY_LIST=("${BAKED_LIST[@]}")
+          PRE_ROTATED="1"
+        fi
+      fi
+      LIST_SIG="$(printf '%s|' "${PLAY_LIST[@]}")"
+      DESIRED_KEY="mpv|${MUTED}|${CURRENT_ROT}|${HW_ROTATED}|${PRE_ROTATED}|${RELOAD_SEQ}|${LIST_SIG}"
       if [[ "${DESIRED_KEY}" != "${ACTIVE_KEY}" ]] || [[ -z "${CHROME_PID}" ]] || ! kill -0 "${CHROME_PID}" 2>/dev/null; then
         stop_child
         ACTIVE_KEY="${DESIRED_KEY}"
         ACTIVE_IS_NATIVE="0"
-        start_mpv_bg "${MUTED}" "${VIDEO_LIST[@]}"
+        start_mpv_bg "${MUTED}" "${PRE_ROTATED}" "${PLAY_LIST[@]}"
       fi
       LAST_ONLINE="${ONLINE}"
       sleep "${POLL_SLEEP}"

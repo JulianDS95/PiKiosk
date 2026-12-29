@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Instalador idempotente de PiKiosk para Raspberry Pi OS (Pi 2/3/Zero 2 W/4/5 · armhf/aarch64 · X11/Wayland).
 set -euo pipefail
+trap 'rc=$?; echo "[ERROR] install.sh falló (código ${rc}) en la línea ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 APP_DIR="/opt/rpi-kiosk"
 ETC_DIR="/etc/rpi-kiosk"
@@ -42,6 +43,7 @@ if [[ ${UNINSTALL} -eq 1 ]]; then
     rm -rf /dev/shm/rpi-kiosk-* /run/rpi-kiosk-offline-since /tmp/rpi-kiosk-* /usr/share/icons/pikiosk-hidden
     rm -rf "${SRC_DIR}" 2>/dev/null || true
     userdel -r "${KIOSK_USER}" 2>/dev/null || true
+    groupdel "${KIOSK_USER}" 2>/dev/null || true
     echo "[*] PiKiosk desinstalado por completo (incluyendo datos, caché, logs, repo y usuario ${KIOSK_USER})."
   else
     echo "[*] Servicios y autoarranque removidos (los datos en ${DATA_DIR} y ${ETC_DIR} se conservaron; usa --purge para borrar todo)."
@@ -49,11 +51,21 @@ if [[ ${UNINSTALL} -eq 1 ]]; then
   exit 0
 fi
 
+# Verificar estructura del repositorio antes de instalar
+for REQ_PATH in "${SRC_DIR}/backend/main.py" "${SRC_DIR}/scripts/kiosk-launcher.sh" "${SRC_DIR}/config/systemd/rpi-kiosk-api.service" "${SRC_DIR}/config/systemd/rpi-kiosk-display.service" "${SRC_DIR}/config/systemd/rpi-kiosk-ota.timer"; do
+  if [[ ! -f "${REQ_PATH}" ]]; then
+    echo "[ERROR] Falta el archivo requerido: ${REQ_PATH}" >&2
+    echo "        Verifica que clonaste el repo completo y que backend/, scripts/ y config/ están en la raíz de ${SRC_DIR}." >&2
+    exit 1
+  fi
+done
+
+echo "[1/5] Respaldando configuración previa y actualizando índices apt..."
 mkdir -p "${BACKUP_DIR}"
 [[ -f "${ETC_DIR}/kiosk.json" ]] && cp -a "${ETC_DIR}/kiosk.json" "${BACKUP_DIR}/kiosk.json.$(date +%Y%m%d%H%M%S)"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
+apt-get update -qq || echo "[WARN] apt-get update devolvió advertencias; continuando con índices locales..."
 ARCH_NOW="$(uname -m)"
 HAS_NEON=true
 if [[ "${ARCH_NOW}" == "armv6l" ]] || ([[ "${ARCH_NOW}" != "aarch64" && "${ARCH_NOW}" != "x86_64" ]] && ! grep -qwE 'neon|asimd' /proc/cpuinfo 2>/dev/null); then
@@ -69,25 +81,43 @@ else
   BROWSER_PKGS=(feh netsurf-gtk)
 fi
 
-apt-get install -y --no-install-recommends \
-  python3 python3-venv python3-pip python3-pam libpam0g git \
-  python3-pil python3-qrcode fonts-dejavu-core \
-  mpv "${BROWSER_PKGS[@]}" \
-  network-manager hostapd dnsmasq avahi-daemon \
-  curl jq iproute2 iputils-ping ca-certificates unzip openssl \
-  unclutter x11-xserver-utils xdotool wlr-randr \
-  cec-utils grim scrot 2>/dev/null || true
+echo "[2/5] Instalando paquetes base del sistema..."
+CORE_PKGS=(
+  python3 python3-venv python3-pip git jq curl iproute2 iputils-ping
+  ca-certificates unzip openssl fonts-dejavu-core
+)
+apt-get install -y --no-install-recommends "${CORE_PKGS[@]}"
+
+OPTIONAL_PKGS=(
+  python3-pam libpam0g python3-pil python3-qrcode
+  mpv "${BROWSER_PKGS[@]}"
+  network-manager hostapd dnsmasq avahi-daemon
+  unclutter x11-xserver-utils xdotool wlr-randr kanshi
+  cec-utils grim scrot
+)
+for PKG in "${OPTIONAL_PKGS[@]}"; do
+  apt-get install -y --no-install-recommends "${PKG}" >/dev/null 2>&1 || echo "[WARN] Paquete opcional no instalado: ${PKG}"
+done
+
+command -v jq >/dev/null 2>&1 || { echo "[ERROR] jq no está disponible tras apt-get install." >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "[ERROR] python3 no está disponible tras apt-get install." >&2; exit 1; }
 
 systemctl enable --now NetworkManager 2>/dev/null || true
 systemctl disable hostapd dnsmasq 2>/dev/null || true
 
 if ! id -u "${KIOSK_USER}" >/dev/null 2>&1; then
-  useradd -m -s /bin/bash -G video,audio,render,input,gpio,netdev "${KIOSK_USER}"
+  if getent group "${KIOSK_USER}" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash -g "${KIOSK_USER}" -G video,audio,render,input,gpio,netdev "${KIOSK_USER}"
+  else
+    useradd -m -s /bin/bash -G video,audio,render,input,gpio,netdev "${KIOSK_USER}"
+  fi
 else
   usermod -aG video,audio,render,input,gpio,netdev "${KIOSK_USER}" 2>/dev/null || true
 fi
 
+echo "[3/5] Copiando archivos a ${APP_DIR} e instalando entorno Python..."
 mkdir -p "${APP_DIR}" "${ETC_DIR}" "${DATA_DIR}/cache" "${DATA_DIR}/packs" "${DATA_DIR}/state" "${DATA_DIR}/logs" "${DATA_DIR}/tmp"
+rm -rf "${APP_DIR}/backend" "${APP_DIR}/frontend" "${APP_DIR}/scripts"
 cp -a "${SRC_DIR}/backend" "${SRC_DIR}/frontend" "${SRC_DIR}/scripts" "${APP_DIR}/"
 chmod +x "${APP_DIR}"/scripts/*.sh "${APP_DIR}"/scripts/*.py
 
@@ -98,15 +128,20 @@ if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
 fi
 
 if [[ ! -d "${APP_DIR}/venv" ]]; then
-  python3 -m venv "${APP_DIR}/venv"
+  python3 -m venv --system-site-packages "${APP_DIR}/venv"
 fi
-"${APP_DIR}/venv/bin/pip" install --upgrade pip -q
-"${APP_DIR}/venv/bin/pip" install -r "${APP_DIR}/backend/requirements.txt" -q
+"${APP_DIR}/venv/bin/pip" install --upgrade pip --prefer-binary -q || echo "[WARN] No se pudo actualizar pip; continuando..."
+if ! "${APP_DIR}/venv/bin/pip" install --prefer-binary -r "${APP_DIR}/backend/requirements.txt"; then
+  echo "[WARN] Falló la instalación completa de requirements.txt; reintentando sin pillow (usa python3-pil del sistema)..."
+  grep -vi '^pillow' "${APP_DIR}/backend/requirements.txt" > /tmp/pikiosk-req-min.txt
+  "${APP_DIR}/venv/bin/pip" install --prefer-binary -r /tmp/pikiosk-req-min.txt
+  rm -f /tmp/pikiosk-req-min.txt
+fi
 
-"${APP_DIR}/scripts/detect-hw.sh" > "${ETC_DIR}/hw-profile.json"
+"${APP_DIR}/scripts/detect-hw.sh" > "${ETC_DIR}/hw-profile.json" || echo '{"ram_mb":1024,"family":"pi3","has_neon":true,"display_server":"wayland"}' > "${ETC_DIR}/hw-profile.json"
 
-RAM_MB=$(jq -r '.ram_mb' "${ETC_DIR}/hw-profile.json")
-if [[ "${RAM_MB}" -le 1024 ]] && [[ -f /etc/dphys-swapfile ]]; then
+RAM_MB="$(jq -r '.ram_mb // 1024' "${ETC_DIR}/hw-profile.json" 2>/dev/null || echo 1024)"
+if [[ "${RAM_MB}" =~ ^[0-9]+$ ]] && [[ "${RAM_MB}" -le 1024 ]] && [[ -f /etc/dphys-swapfile ]]; then
   sed -i 's/^CONF_SWAPSIZE=.*/CONF_SWAPSIZE=1024/' /etc/dphys-swapfile
   systemctl restart dphys-swapfile 2>/dev/null || true
 fi
@@ -327,6 +362,7 @@ chmod 640 "${ETC_DIR}/kiosk.json"
 chown root:"${KIOSK_USER}" "${ETC_DIR}/kiosk.json"
 [[ -d "${SRC_DIR}/.git" ]] && echo "${SRC_DIR}" > "${ETC_DIR}/source-repo.txt"
 
+echo "[4/5] Instalando unidades systemd y habilitando autoarranque..."
 cp "${SRC_DIR}"/config/systemd/*.service "${SRC_DIR}"/config/systemd/*.timer /etc/systemd/system/
 # Ajustar rpi-kiosk-display.service al usuario real de la sesión gráfica
 sed -i "s/^User=kiosk$/User=${RUN_USER}/" /etc/systemd/system/rpi-kiosk-display.service
@@ -337,6 +373,9 @@ rm -f /etc/systemd/system/graphical.target.wants/rpi-kiosk-display.service 2>/de
 rm -rf /dev/shm/rpi-kiosk-webcache* 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
-systemctl restart rpi-kiosk-api.service rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer
+
+echo "[5/5] Iniciando servicios..."
+systemctl restart rpi-kiosk-api.service || echo "[WARN] rpi-kiosk-api.service tardó en arrancar; revisa: journalctl -u rpi-kiosk-api.service -n 30 --no-pager"
+systemctl restart rpi-kiosk-tunnel.service rpi-kiosk-display.service rpi-kiosk-ap-watchdog.timer rpi-kiosk-ota.timer || echo "[WARN] Algún servicio secundario no arrancó de inmediato; revisa systemctl status."
 
 echo "[OK] PiKiosk instalado con auto-arranque (${BOOT_MODE}, usuario: ${RUN_USER}, auto-update GitHub cada 10 min). Portal: http://${DESIRED_HOST}.local:8080"

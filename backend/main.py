@@ -388,6 +388,86 @@ def _replace_optimized_asset(asset_id: str, old_path: Path, new_final: Path, lab
     logger.log("INFO", "cache", f"{label}: {asset_id} ({new_size} B)")
 
 
+def _ensure_rotated_videos_async(rot: int) -> None:
+    if rot not in {90, 180, 270}:
+        return
+
+    def _job() -> None:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            return
+        hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720", "has_neon": True})
+        if hw.get("has_neon") is False:
+            return
+        rot_dir = DATA_DIR / "cache" / "rot"
+        rot_dir.mkdir(parents=True, exist_ok=True)
+        # Limitar resolución final a la pantalla ya rotada para máximo rendimiento en Pi 3B+
+        max_long = 1920 if "1920" in str(hw.get("max_res", "")) else 1280
+        if rot in {90, 270}:
+            vf_rot = "transpose=1" if rot == 90 else "transpose=2"
+            vf_scale = f"scale='min({max_long},iw)':'min({max_long},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            vf = f"{vf_rot},{vf_scale}"
+        else:
+            vf = f"hflip,vflip,scale='min({max_long},iw)':-2"
+        bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
+        entries = cache.manifest.get("entries", {})
+        prio = _low_prio_prefix()
+        for a in bundle.get("assets", []):
+            if a.get("type") != "video":
+                continue
+            aid = str(a.get("id", ""))
+            entry = entries.get(aid) or {}
+            src_str = str(entry.get("local_path", ""))
+            if not src_str:
+                continue
+            src = Path(src_str)
+            if not src.is_file():
+                continue
+            try:
+                if src.stat().st_size > 120 * 1024 * 1024:
+                    continue
+            except Exception:
+                continue
+            dst = rot_dir / f"r{rot}_{src.name}"
+            if dst.exists():
+                try:
+                    if dst.stat().st_mtime >= src.stat().st_mtime and dst.stat().st_size > 10240:
+                        continue
+                except Exception:
+                    pass
+            # Cancelar si el usuario cambió la rotación o activó rotación HW mientras tanto
+            cur_rot = int(DISPLAY_SETTINGS.get("rotation", 0))
+            if cur_rot != rot or bool(DISPLAY_SETTINGS.get("hw_rotated", False)):
+                return
+            tmp_out = DATA_DIR / "tmp" / f"r{rot}_{aid}.mp4"
+            with _OPTIMIZE_LOCK:
+                try:
+                    cmd = [
+                        *prio, ffmpeg_bin, "-y", "-i", str(src),
+                        "-vf", vf,
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                        "-pix_fmt", "yuv420p", "-bf", "0",
+                        "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+                        "-r", "30", "-shortest",
+                        "-movflags", "+faststart",
+                        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                        "-af", "aresample=async=1:first_pts=0",
+                        "-threads", "2",
+                        str(tmp_out),
+                    ]
+                    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=360)
+                    if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 10240:
+                        os.replace(tmp_out, dst)
+                        logger.log("INFO", "display", f"Video pre-rotado {rot}° listo para mpv: {dst.name}")
+                    else:
+                        tmp_out.unlink(missing_ok=True)
+                except Exception as exc:
+                    tmp_out.unlink(missing_ok=True)
+                    logger.log("WARN", "display", f"No se pudo pre-rotar {aid} ({rot}°): {exc}")
+
+    threading.Thread(target=_job, daemon=True).start()
+
+
 def _optimize_video_async(asset_id: str, file_path: Path) -> None:
     def _job() -> None:
         ffmpeg_bin = shutil.which("ffmpeg")
@@ -407,22 +487,25 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
                 if can_remux:
                     cmd = [
                         *prio, ffmpeg_bin, "-y", "-i", str(file_path),
-                        "-c", "copy", "-movflags", "+faststart",
+                        "-c", "copy", "-shortest", "-movflags", "+faststart",
                         str(tmp_out),
                     ]
-                    label = "Video remuxeado rápido (H.264 ya compatible)"
+                    label = "Video remuxeado rápido (H.264 gapless)"
                 else:
                     cmd = [
                         *prio, ffmpeg_bin, "-y", "-i", str(file_path),
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                        "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "15",
+                        "-pix_fmt", "yuv420p", "-bf", "0",
+                        "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+                        "-r", "30", "-shortest",
                         "-vf", f"scale='min({max_w},iw)':-2",
                         "-movflags", "+faststart",
-                        "-c:a", "aac", "-b:a", "128k",
+                        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                        "-af", "aresample=async=1:first_pts=0",
                         "-threads", "2",
                         str(tmp_out),
                     ]
-                    label = "Video optimizado H.264 faststart"
+                    label = "Video optimizado H.264 loop sin cortes"
                 proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
                 if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 10240:
                     tmp_out.unlink(missing_ok=True)
@@ -431,6 +514,9 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
                 new_final = file_path.with_suffix(".mp4")
                 os.replace(tmp_out, new_final)
                 _replace_optimized_asset(asset_id, file_path, new_final, label)
+                cur_rot = int(DISPLAY_SETTINGS.get("rotation", 0))
+                if cur_rot in {90, 180, 270} and not bool(DISPLAY_SETTINGS.get("hw_rotated", False)):
+                    _ensure_rotated_videos_async(cur_rot)
             except Exception as exc:
                 tmp_out.unlink(missing_ok=True)
                 _set_asset_optimized(asset_id, "skipped")
@@ -1176,6 +1262,8 @@ def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_au
         DISPLAY_SETTINGS["rotation_output"] = str(rot_res.get("output", ""))
         DISPLAY_SETTINGS["rotation_detail"] = str(rot_res.get("detail", ""))
         write_json_atomic(DISPLAY_STATE_PATH, DISPLAY_SETTINGS, backup=False)
+        if rot_val in {90, 180, 270} and not DISPLAY_SETTINGS["hw_rotated"]:
+            _ensure_rotated_videos_async(rot_val)
 
     if body.power_action in {"on", "off"}:
         subprocess.run(["sudo", "-n", DISPLAY_SCRIPT, f"power-{body.power_action}"], check=False)
