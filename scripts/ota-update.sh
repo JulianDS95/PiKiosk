@@ -121,11 +121,11 @@ fi
 [[ -z "${BRANCH}" ]] && BRANCH="main"
 
 # 3. Descargar cambios remotos (soporta clones superficiales y cambio main/master)
-if ! fetch_err="$(GIT_TERMINAL_PROMPT=0 timeout 40 git_safe fetch --depth 1 origin "${BRANCH}" 2>&1)"; then
+if ! fetch_err="$(GIT_TERMINAL_PROMPT=0 timeout 40 git -c safe.directory="${REPO_DIR}" -C "${REPO_DIR}" fetch --depth 1 origin "${BRANCH}" 2>&1)"; then
   # Intentar rama alternativa si cambió entre main y master
   ALT_BRANCH="master"
   [[ "${BRANCH}" == "master" ]] && ALT_BRANCH="main"
-  if fetch_err2="$(GIT_TERMINAL_PROMPT=0 timeout 40 git_safe fetch --depth 1 origin "${ALT_BRANCH}" 2>&1)"; then
+  if fetch_err2="$(GIT_TERMINAL_PROMPT=0 timeout 40 git -c safe.directory="${REPO_DIR}" -C "${REPO_DIR}" fetch --depth 1 origin "${ALT_BRANCH}" 2>&1)"; then
     BRANCH="${ALT_BRANCH}"
   else
     clean_err="$(echo "${fetch_err}" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-200)"

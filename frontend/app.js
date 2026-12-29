@@ -278,6 +278,29 @@ $('#urlForm').addEventListener('submit', (e) => {
   }
   sendControl({ action: 'set_url', url, title: $('#webTitleInput').value.trim(), embed_mode: probedEmbedMode || 'auto', add_to_schedule: $('#webAddToSchedule').checked });
 });
+if ($('#btnCacheUrl')) {
+  $('#btnCacheUrl').addEventListener('click', async () => {
+    let url = $('#webUrlInput').value.trim();
+    const st = $('#webCacheStatus');
+    if (!url) { if (st) st.textContent = 'Ingresá primero una URL.'; return; }
+    const lower = url.toLowerCase();
+    if (!lower.startsWith('http://') && !lower.startsWith('https://')) url = 'https://' + url;
+    if (st) st.textContent = 'Descargando copia offline en segundo plano...';
+    try {
+      const res = await apiFetch('/api/web-cache/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cachear');
+      if (st) st.textContent = 'Guardando snapshot offline de ' + url + '...';
+      setTimeout(loadNowPlaying, 3500);
+    } catch (err) {
+      if (st) st.textContent = err.message || 'Error al guardar copia offline';
+    }
+  });
+}
 $('#btnResetQr').addEventListener('click', () => apiFetch('/api/pairing/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: 'web' }) }));
 
 function esc(s) {
@@ -296,7 +319,17 @@ async function loadNowPlaying() {
     } else if (d.item) {
       titleEl.textContent = d.item.title || d.item.play_url;
       if (d.item.type === 'web') {
-        badgeEl.textContent = 'Link continuo';
+        badgeEl.textContent = d.item.offline_cached ? 'Link continuo · caché offline' : 'Link continuo';
+        const st = $('#webCacheStatus');
+        if (st) {
+          const wc = d.item.web_cache;
+          if (wc && wc.ok) {
+            const mb = (Number(wc.bytes || 0) / 1048576).toFixed(1);
+            st.textContent = (d.item.offline_cached ? 'Mostrando copia offline: ' : 'Caché offline lista: ') + (wc.files || 1) + ' archivos · ' + mb + ' MB';
+          } else {
+            st.textContent = 'Sin copia offline aún (se genera automáticamente con Internet).';
+          }
+        }
       } else {
         badgeEl.textContent = (c.paused ? 'Pausado' : 'En loop') + (d.playlist_length > 1 ? ' · ' + (d.index + 1) + '/' + d.playlist_length : '');
       }

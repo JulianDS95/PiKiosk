@@ -398,6 +398,53 @@ start_image_bg() {
   fi
 }
 
+SEAMLESS_LUA="${RUNTIME_TMP}/pikiosk-seamless-${USER_UID}.lua"
+write_seamless_lua() {
+  cat >"${SEAMLESS_LUA}" <<'LUAEOF'
+-- PiKiosk: evita el parpadeo negro al llegar al final del video (EOF)
+-- Salta al inicio o al siguiente archivo ANTES de vaciar el decodificador.
+local jumping = false
+local last_jump_at = 0
+
+local function do_loop_jump()
+  local now = mp.get_time()
+  if jumping or (now - last_jump_at) < 0.45 then return end
+  if mp.get_property_bool("pause", false) then return end
+  jumping = true
+  last_jump_at = now
+  local count = mp.get_property_number("playlist-count", 1) or 1
+  local pos = mp.get_property_number("playlist-pos", 0) or 0
+  if count <= 1 then
+    mp.commandv("seek", 0, "absolute", "keyframes")
+    mp.set_property_bool("pause", false)
+  elseif pos + 1 >= count then
+    mp.commandv("playlist-play-index", 0)
+    mp.set_property_bool("pause", false)
+  else
+    mp.commandv("playlist-next", "force")
+    mp.set_property_bool("pause", false)
+  end
+  mp.add_timeout(0.25, function() jumping = false end)
+end
+
+mp.observe_property("eof-reached", "bool", function(_, v)
+  if v == true then do_loop_jump() end
+end)
+
+mp.observe_property("time-remaining", "number", function(_, rem)
+  if rem == nil or jumping then return end
+  local dur = mp.get_property_number("duration", 0) or 0
+  if dur > 1.0 and rem <= 0.16 then
+    do_loop_jump()
+  end
+end)
+
+mp.register_event("file-loaded", function()
+  jumping = false
+end)
+LUAEOF
+}
+
 start_mpv_bg() {
   local muted="$1"
   local pre_rotated="$2"
@@ -410,17 +457,25 @@ start_mpv_bg() {
   fi
   local mpv_mute="--mute=yes"
   [[ "${muted}" == "false" ]] && mpv_mute="--mute=no"
-  local loop_flag="--loop-playlist=inf"
-  [[ "$#" -eq 1 ]] && loop_flag="--loop-file=inf"
-  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED}, prerot=${pre_rotated}, buf=${MPV_DEMUX_BUF})"
-  "${MPV_BIN}" ${vo_flag} ${rot_flag} --fs --no-osc --no-osd-bar --osd-level=0 --really-quiet \
+  local script_flag=""
+  write_seamless_lua 2>/dev/null || true
+  if [[ -f "${SEAMLESS_LUA}" ]]; then
+    script_flag="--script=${SEAMLESS_LUA}"
+  fi
+  local fallback_loop=""
+  if [[ -z "${script_flag}" ]]; then
+    fallback_loop="--loop-playlist=inf"
+    [[ "$#" -eq 1 ]] && fallback_loop="--loop-file=inf"
+  fi
+  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED}, prerot=${pre_rotated}, buf=${MPV_DEMUX_BUF}, seamless=lua)"
+  "${MPV_BIN}" ${vo_flag} ${rot_flag} ${script_flag} --fs --no-osc --no-osd-bar --osd-level=0 --msg-level=all=error \
     --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
     --background-color=#0f172a --force-window=immediate \
-    --panscan=0 --keepaspect=yes --framedrop=vo \
+    --panscan=0 --keepaspect=yes --framedrop=vo --hr-seek=no \
     --cache=yes --demuxer-max-bytes="${MPV_DEMUX_BUF}" --demuxer-max-back-bytes="${MPV_DEMUX_BUF}" \
     --demuxer-readahead-secs=15 --demuxer-seekable-cache=yes \
     --prefetch-playlist=yes --gapless-audio=yes --audio-stream-silence=yes \
-    ${loop_flag} --keep-open=no --image-display-duration=12 "$@" &
+    --keep-open=always --keep-open-pause=no ${fallback_loop} --image-display-duration=12 "$@" &
   CHROME_PID=$!
 }
 
@@ -446,6 +501,7 @@ P_AP=""
 API_ROT=""
 API_SCALE=""
 API_ROT_MODE="auto"
+CACHED_WEB_URL=""
 STATE_MEDIA_LINES=""
 STATE_VIDEO_LINES=""
 
@@ -466,6 +522,7 @@ while true; do
       "PAUSED=" + ((if .paused == true then "true" else "false" end) | @sh),
       "MUTED=" + ((if .muted == false then "false" else "true" end) | @sh),
       "MANUAL_URL=" + ((.manual_url // "") | tostring | @sh),
+      "CACHED_WEB_URL=" + ((.cached_web_url // "") | tostring | @sh),
       "EMBED_MODE=" + ((.manual_embed_mode // "iframe") | tostring | @sh),
       "RELOAD_SEQ=" + ((.reload_seq // 0) | tostring | @sh),
       "ONLINE=" + ((if .online == true then "true" else "false" end) | @sh),
@@ -609,8 +666,14 @@ while true; do
   TARGET_URL="${LOCAL_SCREEN}"
   IS_NATIVE="0"
   if [[ "${PAIRING_REQ}" != "true" && "${MODE}" == "url" && -n "${MANUAL_URL}" && "${MANUAL_URL}" != /widgets/* && "${EMBED_MODE}" == "chromium_native" ]]; then
-    TARGET_URL="${MANUAL_URL}"
-    IS_NATIVE="1"
+    if [[ "${ONLINE}" == "false" && -n "${CACHED_WEB_URL}" ]]; then
+      echo "[*] Sin Internet; usando snapshot offline en caché (${CACHED_WEB_URL})."
+      TARGET_URL="${LOCAL_SCREEN}"
+      IS_NATIVE="0"
+    else
+      TARGET_URL="${MANUAL_URL}"
+      IS_NATIVE="1"
+    fi
   fi
 
   # En modo nativo reiniciamos si cambia URL, reload_seq o si vuelve Internet (offline -> online)

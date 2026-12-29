@@ -116,10 +116,14 @@
         <h3 style="margin:0;font-size:15px;">Reproducir página web</h3>
         <input id="webUrlInput" type="text" inputmode="url" required placeholder="https://ejemplo.com/tablero" />
         <input id="webTitleInput" type="text" placeholder="Título opcional" />
-        <div class="row-between">
-          <button type="button" id="btnProbeUrl" class="btn-secondary">Comprobar si bloquea iframe</button>
+        <div class="row-between" style="flex-wrap:wrap;gap:6px;">
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="btnProbeUrl" class="btn-secondary">Comprobar si bloquea iframe</button>
+            <button type="button" id="btnCacheUrl" class="btn-secondary">Guardar offline</button>
+          </div>
           <span id="probeResult" class="muted small"></span>
         </div>
+        <span id="webCacheStatus" class="muted small"></span>
         <label class="inline-check">
           <input id="webAddToSchedule" type="checkbox" />
           Guardar link en la lista de contenidos

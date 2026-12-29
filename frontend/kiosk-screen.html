@@ -291,20 +291,28 @@
         nextV.style.zIndex = '0';
         nextV.style.opacity = '1';
         v.style.zIndex = '2';
+        // Respaldo inmediato: si v está muy cerca del EOF, congelar su último frame mientras nextV pinta
+        const nearEof = isFinite(v.duration) && v.duration > 0 && (v.duration - v.currentTime) <= 0.25;
+        if (nearEof) captureHoldFrame(v);
         try {
           nextV.muted = true;
           nextV.currentTime = 0;
         } catch {}
         const npr = nextV.play();
         if (npr && npr.catch) npr.catch(() => {});
-        await waitForFreshVideoFrame(nextV, 0.03, 900, 0.8);
+        const holdTimer = nearEof ? null : setTimeout(() => {
+          if (activeEl === v && activeUrl === url) captureHoldFrame(v);
+        }, 70);
+        await waitForFreshVideoFrame(nextV, 0.03, 950, 0.8);
+        if (holdTimer) clearTimeout(holdTimer);
         if (activeEl === v && activeUrl === url) {
           nextV.style.zIndex = '2';
           nextV.muted = currentMuted;
           v.style.zIndex = '1';
           v.muted = true;
           activeEl = nextV;
-          setTimeout(() => disposeVideo(v), 120);
+          requestAnimationFrame(() => requestAnimationFrame(() => releaseHoldFrame()));
+          setTimeout(() => disposeVideo(v), 180);
           loopRestarting = false;
           if (!currentPaused) {
             attachSingleLoopWatcher(nextV, url);
@@ -335,9 +343,9 @@
 
       if (activeEl === v && activeUrl === url) {
         v.muted = currentMuted;
-        requestAnimationFrame(() => {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
           releaseHoldFrame();
-        });
+        }));
       }
       loopRestarting = false;
       if (activeEl === v && activeUrl === url && !currentPaused) {
@@ -364,8 +372,8 @@
         if (activeEl !== v || activeUrl !== url) return;
         if (!currentPaused && !loopRestarting && isFinite(v.duration) && v.duration > 0.5) {
           const remaining = v.duration - v.currentTime;
-          // Disparar un instante antes del EOF para evitar frames negros al final del MP4
-          const lead = (standbyVideo && standbyUrl === url && standbyReady) ? 0.22 : 0.14;
+          // Disparar antes del EOF para evitar frames negros al final del MP4 o durante el reset del decodificador
+          const lead = (standbyVideo && standbyUrl === url && standbyReady && v.duration > 1.5) ? 0.35 : 0.18;
           if (remaining <= lead && v.currentTime > 0.25) {
             restartSingleVideoSeamless(v, url);
             return;
@@ -392,7 +400,7 @@
         if (activeEl !== v || advanceTriggered) return;
         if (!currentPaused && isFinite(v.duration) && v.duration > 0.5) {
           const remaining = v.duration - v.currentTime;
-          if (remaining <= 0.12 && v.currentTime > 0.25) {
+          if (remaining <= 0.22 && v.currentTime > 0.25) {
             advanceTriggered = true;
             captureHoldFrame(v);
             poll(true);

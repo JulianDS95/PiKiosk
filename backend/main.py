@@ -4,9 +4,13 @@
   captura de pantalla en vivo, rotación/HDMI-CEC, salud del sistema, widgets offline, clonado de flota y OTA.
 """
 import hashlib
+import html as html_lib
 import io
+import ipaddress
 import json
+import mimetypes
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -15,6 +19,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -386,6 +391,266 @@ def _replace_optimized_asset(asset_id: str, old_path: Path, new_final: Path, lab
     PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
     _save_player_state()
     logger.log("INFO", "cache", f"{label}: {asset_id} ({new_size} B)")
+
+
+WEB_CACHE_DIR = DATA_DIR / "cache" / "web"
+_WEB_CACHE_LOCK = threading.Lock()
+_WEB_CACHE_INFLIGHT: set[str] = set()
+_WEB_CACHE_TTL_SEC = 1800
+_WEB_MAX_HTML_BYTES = 8 * 1024 * 1024
+_WEB_MAX_ASSET_BYTES = 4 * 1024 * 1024
+_WEB_MAX_MEDIA_BYTES = 15 * 1024 * 1024
+_WEB_MAX_SNAP_BYTES = 60 * 1024 * 1024
+_WEB_MAX_ASSETS = 80
+_WEB_EXT_ALLOW = {
+    ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".ico", ".woff2", ".woff", ".ttf", ".otf", ".mp4", ".webm", ".mp3", ".json",
+}
+_WEB_URL_ATTR_RE = re.compile(
+    r"""(?i)\b(src|href|poster)\s*=\s*(["'])([^"']+)\2"""
+)
+_WEB_CSS_URL_RE = re.compile(r"""(?i)url\(\s*(["']?)([^"')]+)\1\s*\)""")
+_WEB_BASE_TAG_RE = re.compile(r"""(?is)<base\b[^>]*>""")
+_WEB_INT_CROSS_RE = re.compile(r"""(?i)\s+(?:integrity|crossorigin)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""")
+_WEB_SRCSET_RE = re.compile(r"""(?i)\bsrcset\s*=\s*(["'])([^"']+)\1""")
+
+
+def _web_snap_id(url: str) -> str:
+    return hashlib.sha1(url.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _is_safe_web_url(raw_url: str) -> bool:
+    try:
+        parsed = urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower()
+    if host in {"localhost", "ip6-localhost", "ip6-loopback"} or host.endswith(".localhost"):
+        return False
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        return not (ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        for info in infos:
+            addr = info[4][0]
+            try:
+                ip_obj = ipaddress.ip_address(addr)
+                if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+                    return False
+            except ValueError:
+                continue
+    except Exception:
+        return True
+    return True
+
+
+def _get_web_cache_meta(url: str) -> dict | None:
+    if not url or url.startswith("/"):
+        return None
+    snap_id = _web_snap_id(url)
+    snap_dir = WEB_CACHE_DIR / snap_id
+    meta_file = snap_dir / "meta.json"
+    idx_file = snap_dir / "index.html"
+    if not meta_file.is_file() or not idx_file.is_file():
+        return None
+    meta = read_json_safe(meta_file, None)
+    if not isinstance(meta, dict) or not meta.get("ok"):
+        return None
+    return {**meta, "snap_id": snap_id, "local_url": f"/web-cache/{snap_id}/index.html"}
+
+
+def _guess_web_ext(url: str, content_type: str) -> str:
+    path_ext = Path(urlparse(url).path).suffix.lower()
+    if path_ext in _WEB_EXT_ALLOW:
+        return path_ext
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    guessed = mimetypes.guess_extension(ct) or ""
+    if guessed == ".jpe":
+        guessed = ".jpg"
+    if guessed in _WEB_EXT_ALLOW:
+        return guessed
+    if "css" in ct:
+        return ".css"
+    if "javascript" in ct or "ecmascript" in ct:
+        return ".js"
+    return ".bin"
+
+
+def _snapshot_web_url_async(url: str, force: bool = False) -> bool:
+    clean_url = (url or "").strip()
+    if not clean_url or clean_url.startswith("/widgets/") or clean_url.startswith("/web-cache/"):
+        return False
+    if not _is_safe_web_url(clean_url):
+        return False
+    meta = _get_web_cache_meta(clean_url)
+    if meta and not force:
+        age = time.time() - float(meta.get("cached_at", 0) or 0)
+        if age < _WEB_CACHE_TTL_SEC:
+            return False
+    snap_id = _web_snap_id(clean_url)
+    with _WEB_CACHE_LOCK:
+        if snap_id in _WEB_CACHE_INFLIGHT:
+            return False
+        _WEB_CACHE_INFLIGHT.add(snap_id)
+
+    def _job() -> None:
+        tmp_dir = DATA_DIR / "tmp" / f"web-{snap_id}-{secrets.token_hex(3)}"
+        assets_dir = tmp_dir / "assets"
+        try:
+            WEB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            headers = {"User-Agent": "Mozilla/5.0 (X11; Linux armv7l) PiKiosk-Cache/1.0"}
+            downloaded: dict[str, str] = {}
+            total_bytes = 0
+            asset_count = 0
+
+            with httpx.Client(follow_redirects=True, timeout=15.0, headers=headers) as client:
+                resp = client.get(clean_url)
+                if resp.status_code >= 400:
+                    return
+                ctype = resp.headers.get("content-type", "").lower()
+                if "html" not in ctype and "<html" not in resp.text[:400].lower():
+                    return
+                base_url = str(resp.url)
+                html_bytes = resp.content[:_WEB_MAX_HTML_BYTES]
+                raw_html = html_bytes.decode(resp.encoding or "utf-8", errors="replace")
+                total_bytes += len(html_bytes)
+
+                def _fetch_sub(raw_ref: str, rel_prefix: str, css_base: str) -> str | None:
+                    nonlocal total_bytes, asset_count
+                    ref = html_lib.unescape((raw_ref or "").strip())
+                    if not ref or ref.startswith(("#", "data:", "blob:", "javascript:", "mailto:", "tel:")):
+                        return None
+                    full_url = urljoin(css_base, ref).split("#", 1)[0]
+                    if not _is_safe_web_url(full_url):
+                        return None
+                    if full_url in downloaded:
+                        return f"{rel_prefix}{downloaded[full_url]}"
+                    if asset_count >= _WEB_MAX_ASSETS or total_bytes >= _WEB_MAX_SNAP_BYTES:
+                        return None
+                    try:
+                        sub = client.get(full_url, timeout=10.0)
+                        if sub.status_code >= 400:
+                            return None
+                        sub_ct = sub.headers.get("content-type", "")
+                        if "text/html" in sub_ct.lower():
+                            return None
+                        ext = _guess_web_ext(str(sub.url), sub_ct)
+                        if ext == ".bin" and "image/" not in sub_ct.lower() and "font/" not in sub_ct.lower():
+                            return None
+                        cap = _WEB_MAX_MEDIA_BYTES if ext in {".mp4", ".webm", ".mp3"} else _WEB_MAX_ASSET_BYTES
+                        content = sub.content
+                        if len(content) > cap or (total_bytes + len(content)) > _WEB_MAX_SNAP_BYTES:
+                            return None
+                        fname = hashlib.sha1(full_url.encode("utf-8")).hexdigest()[:12] + ext
+                        if ext == ".css":
+                            css_txt = content.decode(sub.encoding or "utf-8", errors="replace")
+                            downloaded[full_url] = fname
+                            asset_count += 1
+                            total_bytes += len(content)
+
+                            def _css_sub(m: re.Match) -> str:
+                                q = m.group(1) or ""
+                                loc = _fetch_sub(m.group(2), "./", str(sub.url))
+                                return f"url({q}{loc}{q})" if loc else m.group(0)
+
+                            css_txt = _WEB_CSS_URL_RE.sub(_css_sub, css_txt)
+                            (assets_dir / fname).write_text(css_txt, encoding="utf-8")
+                        else:
+                            (assets_dir / fname).write_bytes(content)
+                            downloaded[full_url] = fname
+                            asset_count += 1
+                            total_bytes += len(content)
+                        return f"{rel_prefix}{fname}"
+                    except Exception:
+                        return None
+
+                def _replace_attr(m: re.Match) -> str:
+                    attr = m.group(1)
+                    quote = m.group(2)
+                    val = m.group(3)
+                    # Ignorar enlaces de navegación <a href=...> no relevantes
+                    if attr.lower() == "href":
+                        low_v = val.lower().split("?", 1)[0]
+                        if not any(low_v.endswith(e) for e in (".css", ".ico", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff2", ".woff")):
+                            return m.group(0)
+                    loc = _fetch_sub(val, "./assets/", base_url)
+                    return f"{attr}={quote}{loc}{quote}" if loc else m.group(0)
+
+                def _replace_srcset(m: re.Match) -> str:
+                    quote = m.group(1)
+                    parts = []
+                    for entry in m.group(2).split(","):
+                        tokens = entry.strip().split()
+                        if not tokens:
+                            continue
+                        loc = _fetch_sub(tokens[0], "./assets/", base_url)
+                        if loc:
+                            tokens[0] = loc
+                        parts.append(" ".join(tokens))
+                    return f"srcset={quote}{', '.join(parts)}{quote}" if parts else m.group(0)
+
+                def _replace_inline_css(m: re.Match) -> str:
+                    q = m.group(1) or ""
+                    loc = _fetch_sub(m.group(2), "./assets/", base_url)
+                    return f"url({q}{loc}{q})" if loc else m.group(0)
+
+                out_html = _WEB_BASE_TAG_RE.sub("", raw_html)
+                out_html = _WEB_URL_ATTR_RE.sub(_replace_attr, out_html)
+                out_html = _WEB_SRCSET_RE.sub(_replace_srcset, out_html)
+                out_html = _WEB_CSS_URL_RE.sub(_replace_inline_css, out_html)
+                # Quitar integrity/crossorigin en tags reescritos a ./assets/ para que Chromium nunca los bloquee
+                out_html = re.sub(
+                    r"""(?i)<(?:link|script)\b[^>]*\./assets/[^>]*>""",
+                    lambda tm: _WEB_INT_CROSS_RE.sub("", tm.group(0)),
+                    out_html,
+                )
+                (tmp_dir / "index.html").write_text(out_html, encoding="utf-8")
+                meta_out = {
+                    "snap_id": snap_id,
+                    "url": clean_url,
+                    "final_url": base_url,
+                    "cached_at": int(time.time()),
+                    "files": asset_count + 1,
+                    "bytes": total_bytes,
+                    "ok": True,
+                }
+                (tmp_dir / "meta.json").write_text(json.dumps(meta_out, ensure_ascii=False), encoding="utf-8")
+                dest = WEB_CACHE_DIR / snap_id
+                old_dest = WEB_CACHE_DIR / f".old-{snap_id}"
+                shutil.rmtree(old_dest, ignore_errors=True)
+                if dest.exists():
+                    os.replace(dest, old_dest)
+                os.replace(tmp_dir, dest)
+                shutil.rmtree(old_dest, ignore_errors=True)
+                logger.log("INFO", "cache", f"Página web guardada offline: {clean_url} ({asset_count + 1} archivos, {total_bytes} B)")
+        except Exception as exc:
+            logger.log("WARN", "cache", f"No se pudo cachear web {clean_url}: {exc}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            with _WEB_CACHE_LOCK:
+                _WEB_CACHE_INFLIGHT.discard(snap_id)
+
+    threading.Thread(target=_job, daemon=True).start()
+    return True
+
+
+def _resolve_web_play_url(url: str, online: bool) -> tuple[str, bool]:
+    if not url or url.startswith("/widgets/"):
+        return url, False
+    meta = _get_web_cache_meta(url)
+    if online:
+        if not meta or (time.time() - float(meta.get("cached_at", 0) or 0)) >= _WEB_CACHE_TTL_SEC:
+            _snapshot_web_url_async(url, force=False)
+        return url, False
+    if meta:
+        return str(meta["local_url"]), True
+    return url, False
 
 
 def _ensure_rotated_videos_async(rot: int) -> None:
@@ -821,11 +1086,18 @@ def player_state(request: Request):
     all_local_images = bool(pl) and len(image_paths) == len(pl)
     img_dur = next((int(it.get("duration_sec", 12) or 12) for it in pl if it.get("type") == "image"), 12)
     pairing = _build_pairing_info(wifi)
+    online_now = bool(wifi.get("online", False))
+    cached_web_url = ""
+    if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
+        resolved_u, is_off = _resolve_web_play_url(str(PLAYER_STATE["manual_url"]), online_now)
+        if is_off:
+            cached_web_url = resolved_u
     payload = {
         **PLAYER_STATE,
         "pairing_required": PAIRING_STATE["pairing_required"],
         "cursor": PLAYLIST_CURSOR["index"],
-        "online": bool(wifi.get("online", False)),
+        "online": online_now,
+        "cached_web_url": cached_web_url,
         "all_local_videos": all_local_videos,
         "all_local_images": all_local_images,
         "image_duration_sec": max(3, img_dur),
@@ -864,6 +1136,8 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         PLAYER_STATE["paused"] = False
     elif act == "reload":
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+        if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
+            _snapshot_web_url_async(str(PLAYER_STATE["manual_url"]), force=True)
     elif act == "set_mode" and body.mode:
         PLAYER_STATE["mode"] = body.mode
         PAIRING_STATE["pairing_required"] = (body.mode == "pairing")
@@ -876,7 +1150,7 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         if not target:
             raise HTTPException(status_code=404, detail="Contenido no encontrado.")
         if target.get("type") == "web":
-            # Los links web no tienen duración: se reproducen de forma continua
+            # Los links web no tienen duración: se reproducen de forma continua y se cachean para uso offline
             PLAYER_STATE["manual_url"] = target["source_url"]
             PLAYER_STATE["manual_title"] = target.get("title") or target["source_url"]
             PLAYER_STATE["manual_embed_mode"] = target.get("embed_mode", "iframe")
@@ -884,6 +1158,7 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
             PLAYER_STATE["paused"] = False
             PAIRING_STATE["pairing_required"] = False
             PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+            _snapshot_web_url_async(target["source_url"], force=False)
         else:
             base_rule = bundle["schedules"][0]
             if body.asset_id not in base_rule.get("asset_ids", []):
@@ -925,6 +1200,8 @@ async def player_control(body: PlayerControlRequest, _user: str = Depends(requir
         PLAYER_STATE["paused"] = False
         PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
         PAIRING_STATE["pairing_required"] = False
+        if not url.startswith("/widgets/"):
+            _snapshot_web_url_async(url, force=True)
 
         if body.add_to_schedule:
             bundle = read_json_safe(SCHEDULE_PATH, {"assets": [], "schedules": []})
@@ -978,20 +1255,26 @@ def player_current(request: Request, advance: bool = False):
 
     if PLAYER_STATE.get("mode") == "url" and PLAYER_STATE.get("manual_url"):
         wifi = _get_wifi_status_fast()
+        online_now = bool(wifi.get("online", False))
+        raw_url = str(PLAYER_STATE["manual_url"])
+        play_url, is_offline_cached = _resolve_web_play_url(raw_url, online_now)
+        cache_meta = _get_web_cache_meta(raw_url)
         payload = {
             "pairing_required": False,
-            "fallback": False,
-            "online": bool(wifi.get("online", False)),
+            "fallback": is_offline_cached,
+            "online": online_now,
             "playlist_length": 1,
             "index": 0,
             "control": PLAYER_STATE,
             "item": {
                 "id": "manual-url",
-                "title": PLAYER_STATE.get("manual_title") or PLAYER_STATE["manual_url"],
-                "type": "widget" if PLAYER_STATE["manual_url"].startswith("/widgets/") else "web",
-                "play_url": PLAYER_STATE["manual_url"],
-                "source_url": PLAYER_STATE["manual_url"],
-                "embed_mode": PLAYER_STATE.get("manual_embed_mode", "iframe"),
+                "title": PLAYER_STATE.get("manual_title") or raw_url,
+                "type": "widget" if raw_url.startswith("/widgets/") else "web",
+                "play_url": play_url,
+                "source_url": raw_url,
+                "embed_mode": "iframe" if is_offline_cached else PLAYER_STATE.get("manual_embed_mode", "iframe"),
+                "offline_cached": is_offline_cached,
+                "web_cache": cache_meta,
                 "duration_sec": 0,
                 "muted": PLAYER_STATE.get("muted", True),
             },
@@ -1382,11 +1665,53 @@ def reset_pairing(body: ResetPairingRequest, user: str = Depends(require_auth)):
     return {"ok": True, "pairing_required": True}
 
 
+@app.get("/api/web-cache")
+def list_web_cache():
+    items = []
+    if WEB_CACHE_DIR.is_dir():
+        for d in sorted(WEB_CACHE_DIR.iterdir()):
+            meta_f = d / "meta.json"
+            if d.is_dir() and not d.name.startswith(".") and meta_f.is_file():
+                meta = read_json_safe(meta_f, None)
+                if isinstance(meta, dict) and meta.get("ok"):
+                    items.append({**meta, "snap_id": d.name, "local_url": f"/web-cache/{d.name}/index.html"})
+    return {"items": items, "inflight": sorted(_WEB_CACHE_INFLIGHT)}
+
+
+@app.post("/api/web-cache/refresh")
+def refresh_web_cache(body: UrlProbeRequest, _user: str = Depends(require_auth)):
+    url = (body.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="URL requerida.")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        url = "https://" + url
+    if not _is_safe_web_url(url):
+        raise HTTPException(status_code=400, detail="URL no permitida para caché offline.")
+    started = _snapshot_web_url_async(url, force=True)
+    return {"ok": True, "started": started, "snap_id": _web_snap_id(url), "meta": _get_web_cache_meta(url)}
+
+
+@app.delete("/api/web-cache/{snap_id}")
+def delete_web_cache(snap_id: str, _user: str = Depends(require_auth)):
+    if not re.fullmatch(r"[a-f0-9]{16}", snap_id):
+        raise HTTPException(status_code=400, detail="ID inválido.")
+    target = (WEB_CACHE_DIR / snap_id).resolve()
+    try:
+        target.relative_to(WEB_CACHE_DIR.resolve())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Ruta inválida.")
+    if target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+    return {"ok": True}
+
+
 @app.get("/api/logs")
 def get_logs(limit: int = 80):
     return {"entries": logger.tail(min(limit, 200))}
 
 
+WEB_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/web-cache", StaticFiles(directory=str(WEB_CACHE_DIR)), name="web-cache")
 app.mount("/cache", StaticFiles(directory=str(DATA_DIR / "cache")), name="cache")
 app.mount("/packs", StaticFiles(directory=str(DATA_DIR / "packs")), name="packs")
 app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
