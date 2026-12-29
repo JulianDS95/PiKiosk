@@ -336,10 +336,28 @@ def _low_prio_prefix() -> list[str]:
     return prefix
 
 
+def _video_target_bounds(hw: dict) -> tuple[int, int]:
+    if str(hw.get("family", "")).lower() in {"pi1_armv6", "pi2", "pi3", "zero2w"}:
+        return 1280, 720
+    max_long = 1920 if "1920" in str(hw.get("max_res", "")) else 1280
+    max_short = 1080 if max_long >= 1920 else 720
+    return max_long, max_short
+
+
+def _video_scale_filter(max_long: int, max_short: int) -> str:
+    return (
+        f"scale='if(gte(iw,ih),min({max_long},iw),min({max_short},iw))':"
+        f"'if(gte(iw,ih),min({max_short},ih),min({max_long},ih))':"
+        "force_original_aspect_ratio=decrease,"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+
+
 def _probe_video_for_remux(file_path: Path, max_w: int) -> bool:
     ffprobe_bin = shutil.which("ffprobe")
     if not ffprobe_bin:
         return False
+    max_short = 1080 if max_w >= 1920 else 720
     try:
         proc = subprocess.run(
             [
@@ -358,7 +376,11 @@ def _probe_video_for_remux(file_path: Path, max_w: int) -> bool:
         v = v_streams[0]
         if v.get("codec_name") != "h264" or v.get("pix_fmt") != "yuv420p":
             return False
-        if int(v.get("width") or 0) > max_w:
+        w = int(v.get("width") or 0)
+        h = int(v.get("height") or 0)
+        if w <= 0 or h <= 0 or (w % 2) != 0 or (h % 2) != 0:
+            return False
+        if max(w, h) > max_w or min(w, h) > max_short:
             return False
         a_streams = [s for s in streams if s.get("codec_type") == "audio"]
         for a in a_streams:
@@ -677,16 +699,58 @@ def _doohmain_safe_segment(val: str) -> bool:
     return bool(val) and ".." not in val and bool(re.fullmatch(r"[A-Za-z0-9._-]+", val))
 
 
+def _doohmain_ensure_safe_video(dest: Path) -> bool:
+    hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720", "has_neon": True})
+    max_long, max_short = _video_target_bounds(hw)
+    if _probe_video_for_remux(dest, max_long):
+        return False
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or hw.get("has_neon") is False:
+        return False
+    tmp_opt = dest.with_suffix(".opt.mp4")
+    with _OPTIMIZE_LOCK:
+        try:
+            prio = _low_prio_prefix()
+            cmd = [
+                *prio, ffmpeg_bin, "-y", "-i", str(dest),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-bf", "0",
+                "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
+                "-r", "30", "-shortest",
+                "-vf", _video_scale_filter(max_long, max_short),
+                "-movflags", "+faststart",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+                "-threads", "2",
+                str(tmp_opt),
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            if proc.returncode == 0 and tmp_opt.is_file() and tmp_opt.stat().st_size > 1024:
+                os.replace(tmp_opt, dest)
+                PLAYER_STATE["reload_seq"] = int(PLAYER_STATE.get("reload_seq", 0)) + 1
+                logger.log("INFO", "cache", f"Video Doohmain ajustado a <= {max_long}x{max_short} (H.264 yuv420p): {dest.name}")
+                return True
+        except Exception as exc:
+            logger.log("WARN", "cache", f"No se pudo reescalar video Doohmain {dest.name}: {exc}")
+        finally:
+            tmp_opt.unlink(missing_ok=True)
+    return False
+
+
 def _doohmain_download_video(client: httpx.Client, base: str, folder: str, sc_id: str, filename: str, video_url: str, last_update: str) -> str:
     if not _is_safe_web_url(video_url):
         return ""
     DOOHMAIN_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    hw = read_json_safe(HW_PROFILE_PATH, {"max_res": "1280x720", "has_neon": True})
+    max_long, _ = _video_target_bounds(hw)
     key = hashlib.sha256(f"{base}|{folder}|{sc_id}|{filename}".encode("utf-8")).hexdigest()[:16]
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename)[:96]
     dest = DOOHMAIN_CACHE_DIR / f"{key}_{safe_name}"
     meta_path = DOOHMAIN_CACHE_DIR / f"{key}_{safe_name}.meta.json"
     meta = read_json_safe(meta_path, {}) if meta_path.is_file() else {}
     if dest.is_file() and dest.stat().st_size > 1024 and meta.get("url") == video_url and last_update and meta.get("last_update") == last_update:
+        if int(meta.get("optimized_max_w") or 0) != max_long:
+            _doohmain_ensure_safe_video(dest)
+            write_json_atomic(meta_path, {**meta, "optimized_max_w": max_long})
         return str(dest)
 
     # Verifica encabezados para evitar descargas innecesarias cuando no cambió last_update
@@ -702,6 +766,9 @@ def _doohmain_download_video(client: httpx.Client, base: str, folder: str, sc_id
                 return ""
             if dest.is_file() and dest.stat().st_size > 1024 and meta.get("url") == video_url:
                 if (etag and meta.get("etag") == etag) or (last_mod and meta.get("last_modified") == last_mod):
+                    if int(meta.get("optimized_max_w") or 0) != max_long:
+                        _doohmain_ensure_safe_video(dest)
+                        write_json_atomic(meta_path, {**meta, "optimized_max_w": max_long})
                     return str(dest)
     except Exception:
         if dest.is_file() and dest.stat().st_size > 1024 and meta.get("url") == video_url:
@@ -727,12 +794,14 @@ def _doohmain_download_video(client: httpx.Client, base: str, folder: str, sc_id
             tmp_path.unlink(missing_ok=True)
             return str(dest) if (dest.is_file() and dest.stat().st_size > 1024) else ""
         os.replace(tmp_path, dest)
+        _doohmain_ensure_safe_video(dest)
         write_json_atomic(meta_path, {
             "url": video_url,
             "etag": etag,
             "last_modified": last_mod,
             "content_length": total,
             "last_update": last_update,
+            "optimized_max_w": max_long,
             "downloaded_at": time.time(),
         })
         logger.log("INFO", "cache", f"Video Doohmain cacheado para mpv: {safe_name} ({total} B)")
@@ -1124,7 +1193,7 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
         if hw.get("has_neon") is False:
             _set_asset_optimized(asset_id, "skipped")
             return
-        max_w = 1920 if "1920" in str(hw.get("max_res", "")) else 1280
+        max_w, max_short = _video_target_bounds(hw)
         tmp_out = DATA_DIR / "tmp" / f"{asset_id}.opt.mp4"
         with _OPTIMIZE_LOCK:
             try:
@@ -1144,7 +1213,7 @@ def _optimize_video_async(asset_id: str, file_path: Path) -> None:
                         "-pix_fmt", "yuv420p", "-bf", "0",
                         "-g", "30", "-keyint_min", "30", "-sc_threshold", "0",
                         "-r", "30", "-shortest",
-                        "-vf", f"scale='min({max_w},iw)':-2",
+                        "-vf", _video_scale_filter(max_w, max_short),
                         "-movflags", "+faststart",
                         "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                         "-af", "aresample=async=1:first_pts=0",

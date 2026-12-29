@@ -48,8 +48,8 @@ case "${FAMILY}" in
     ;;
   pi3)
     VIDEO_BACKEND="mpv_preferred"
-    MPV_HWDEC="v4l2m2m-copy"
-    MAX_RES="1920x1080"
+    MPV_HWDEC="no"
+    MAX_RES="1280x720"
     CACHE_REC_MB=1536
     CHROMIUM_EXTRA="--disable-gpu-rasterization --disable-gpu-memory-buffer-video-frames --disable-accelerated-video-decode --js-flags=--max-old-space-size=384"
     ;;

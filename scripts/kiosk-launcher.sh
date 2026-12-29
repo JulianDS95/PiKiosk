@@ -28,6 +28,7 @@ AUDIO_AUTOPLAY="$(jq -r '.hardware.audio_autoplay // false' "${CONFIG}" 2>/dev/n
 
 DISPLAY_SERVER="$(jq -r '.display_server // "x11"' "${HW_PROFILE}" 2>/dev/null || echo "x11")"
 [[ "${DISPLAY_OVERRIDE}" != "auto" ]] && DISPLAY_SERVER="${DISPLAY_OVERRIDE}"
+HW_FAMILY="$(jq -r '.family // ""' "${HW_PROFILE}" 2>/dev/null || echo "")"
 MPV_HWDEC="$(jq -r '.mpv_hwdec // "auto-safe"' "${HW_PROFILE}" 2>/dev/null || echo "auto-safe")"
 RAM_MB="$(jq -r '.ram_mb // 1024' "${HW_PROFILE}" 2>/dev/null || echo "1024")"
 MPV_DEMUX_BUF="32MiB"
@@ -485,9 +486,14 @@ start_mpv_bg() {
     fallback_loop="--loop-playlist=inf"
     [[ "$#" -eq 1 ]] && fallback_loop="--loop-file=inf"
   fi
-  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED}, prerot=${pre_rotated}, buf=${MPV_DEMUX_BUF}, seamless=lua)"
+  # Evitar pantallazo verde de 1-2 frames (planos U/V en cero) de v4l2m2m-copy en Pi 2/3/Zero 2 W incluso con hw-profile.json previo
+  local eff_hwdec="${MPV_HWDEC}"
+  if [[ "${eff_hwdec}" == "v4l2m2m-copy" && "${HW_FAMILY}" =~ ^(pi2|pi3|zero2w)$ ]]; then
+    eff_hwdec="no"
+  fi
+  echo "[*] Reproduciendo en mpv nativo ($# archivo/s, rot=${CURRENT_ROT}, hw_rot=${HW_ROTATED}, prerot=${pre_rotated}, hwdec=${eff_hwdec}, buf=${MPV_DEMUX_BUF}, seamless=lua)"
   "${MPV_BIN}" ${vo_flag} ${rot_flag} ${script_flag} --fs --no-osc --no-osd-bar --osd-level=0 --msg-level=all=error \
-    --cursor-autohide=always --hwdec="${MPV_HWDEC}" ${mpv_mute} \
+    --cursor-autohide=always --hwdec="${eff_hwdec}" ${mpv_mute} \
     --background-color=#0f172a --force-window=immediate \
     --panscan=0 --keepaspect=yes --framedrop=vo --hr-seek=no \
     --cache=yes --demuxer-max-bytes="${MPV_DEMUX_BUF}" --demuxer-max-back-bytes="${MPV_DEMUX_BUF}" \
