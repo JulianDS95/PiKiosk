@@ -182,12 +182,26 @@ def _save_player_state() -> None:
     write_json_atomic(PLAYER_STATE_PATH, PLAYER_STATE, backup=False)
 
 
+def _parse_json_stdout(raw: str) -> dict:
+    txt = (raw or "").strip()
+    if not txt:
+        raise ValueError("empty_stdout")
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        start = txt.find("{")
+        end = txt.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(txt[start:end + 1])
+        raise
+
+
 def _run_json_cmd(cmd: list[str], timeout: int = 25) -> dict:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
         raw = (proc.stdout or "").strip()
         if raw:
-            return json.loads(raw)
+            return _parse_json_stdout(raw)
         err = (proc.stderr or f"Salida vacía (rc={proc.returncode})").strip()
         logger.log("ERROR", "watchdog", f"Comando falló {cmd[0]}: {err}")
         return {"ok": False, "error": err}
@@ -1129,7 +1143,7 @@ def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_au
             )
             raw_out = (proc.stdout or "").strip()
             if raw_out:
-                rot_res = json.loads(raw_out.splitlines()[-1])
+                rot_res = _parse_json_stdout(raw_out)
             else:
                 rot_res = {
                     "ok": True,
@@ -1139,12 +1153,23 @@ def update_display(body: DisplaySettingsRequest, _user: str = Depends(require_au
                     "detail": (proc.stderr or "Sin salida de display-control.sh").strip()[:200],
                 }
         except Exception as exc:
+            live_hw = False
+            try:
+                live = json.loads(Path("/dev/shm/rpi-kiosk-hw-rot-state").read_text(encoding="utf-8"))
+                if int(live.get("rot", -1)) == rot_val and str(live.get("mode", mode_val)) == mode_val:
+                    live_hw = bool(live.get("hw_rotated", False))
+            except Exception:
+                pass
             rot_res = {
                 "ok": True,
-                "hw_rotated": False,
-                "method": "software_fallback",
+                "hw_rotated": live_hw,
+                "method": "compositor" if live_hw else "software_fallback",
                 "output": "",
-                "detail": f"Fallback software activado ({exc})",
+                "detail": (
+                    "Rotación aplicada por compositor (salida JSON ignorada)."
+                    if live_hw
+                    else f"Fallback software activado ({exc})"
+                ),
             }
         DISPLAY_SETTINGS["hw_rotated"] = bool(rot_res.get("hw_rotated", False))
         DISPLAY_SETTINGS["rotation_method"] = str(rot_res.get("method", "software_fallback"))

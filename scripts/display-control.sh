@@ -160,7 +160,7 @@ display_diag() {
   fi
   [[ -f /dev/shm/rpi-kiosk-hw-rot-state ]] && hw_state="$(cat /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || echo '{}')"
   if command -v jq >/dev/null 2>&1; then
-    jq -n \
+    jq -cn \
       --arg display_server "${DISPLAY_SERVER}" \
       --arg output "${wl_out:-${x_out}}" \
       --arg wayland_transform "${wl_tf}" \
@@ -221,7 +221,7 @@ emit_rotate_json() {
   printf '{"rot":%s,"mode":"%s","hw_rotated":%s}\n' "${rot}" "${mode}" "${hw}" > /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
   chmod 644 /dev/shm/rpi-kiosk-hw-rot-state 2>/dev/null || true
   if command -v jq >/dev/null 2>&1; then
-    jq -n \
+    jq -cn \
       --argjson ok "${ok}" \
       --argjson rotation "${rot}" \
       --argjson scale "${scale}" \

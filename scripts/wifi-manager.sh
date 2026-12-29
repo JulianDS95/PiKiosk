@@ -103,7 +103,7 @@ connect_with_rollback() {
   local err=""
 
   if ! has_nm; then
-    jq -n '{ok:false,error:"NetworkManager no está activo en este equipo."}'
+    jq -cn '{ok:false,error:"NetworkManager no está activo en este equipo."}'
     return 0
   fi
 
@@ -173,9 +173,9 @@ connect_with_rollback() {
 
   if [[ "${connected_ok}" -eq 1 ]]; then
     rm -f /run/rpi-kiosk-offline-since
-    jq -n --arg ssid "${ssid}" --arg ip "${ip_now}" --arg con "${con_name}" \
+    jq -cn --arg ssid "${ssid}" --arg ip "${ip_now}" --arg con "${con_name}" \
       '{ap_active:false,ssid:$ssid,ip:$ip,connection:$con}' > "${STATE_FILE}" 2>/dev/null || true
-    jq -n --arg ssid "${ssid}" --arg ip "${ip_now}" '{ok:true,rollback:false,ssid:$ssid,ip:$ip}'
+    jq -cn --arg ssid "${ssid}" --arg ip "${ip_now}" '{ok:true,rollback:false,ssid:$ssid,ip:$ip}'
     return 0
   fi
 
@@ -191,7 +191,7 @@ connect_with_rollback() {
   fi
   local clean_err
   clean_err="$(echo "${err}" | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-180)"
-  jq -n --arg restored "${restored}" --arg error "${clean_err:-No se pudo obtener IP en ${ssid}}" \
+  jq -cn --arg restored "${restored}" --arg error "${clean_err:-No se pudo obtener IP en ${ssid}}" \
     '{ok:false,rollback:true,restored:$restored,error:$error}'
   return 0
 }
@@ -231,7 +231,7 @@ set_wifi_country() {
   local cc
   cc="$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z' | cut -c1-2)"
   if [[ ! "${cc}" =~ ^[A-Z]{2}$ ]]; then
-    jq -n '{ok:false,error:"Código de país inválido (usa 2 letras ISO, ej: AR, ES, MX, US)."}'
+    jq -cn '{ok:false,error:"Código de país inválido (usa 2 letras ISO, ej: AR, ES, MX, US)."}'
     return 0
   fi
   local ok=false
@@ -246,7 +246,7 @@ set_wifi_country() {
   fi
   local current
   current="$(get_wifi_country)"
-  jq -n --argjson ok "${ok}" --arg country "${current}" --arg requested "${cc}"     '{ok:$ok,country:$country,requested:$requested}'
+  jq -cn --argjson ok "${ok}" --arg country "${current}" --arg requested "${cc}"     '{ok:$ok,country:$country,requested:$requested}'
 }
 
 wifi_diag() {
@@ -261,7 +261,7 @@ wifi_diag() {
   cc="$(get_wifi_country)"
   command -v rfkill >/dev/null 2>&1 && rfkill_out="$(rfkill list wifi 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g' | cut -c1-180 || true)"
   [[ "${cur_ssid}" == "${AP_CON_NAME}" ]] && ap_active="true"
-  jq -n \
+  jq -cn \
     --arg iface "${IFACE}" \
     --arg ssid "${cur_ssid}" \
     --arg ip "${cur_ip}" \
@@ -279,7 +279,7 @@ case "${1:-status}" in
   ap-start) start_rescue_ap ;;
   watchdog) watchdog ;;
   country-get)
-    jq -n --arg country "$(get_wifi_country)" '{ok:true,country:$country}'
+    jq -cn --arg country "$(get_wifi_country)" '{ok:true,country:$country}'
     ;;
   country-set) set_wifi_country "${2:-}" ;;
   diag) wifi_diag ;;
@@ -292,7 +292,7 @@ case "${1:-status}" in
     fi
     cur_ip="$(get_iface_ip)"
     [[ -z "${cur_ip}" ]] && cur_ip="$(hostname -I | awk '{print $1}' || true)"
-    jq -n --argjson online "${online}" --arg ip "${cur_ip}" --arg ssid "${cur_ssid}" --arg country "$(get_wifi_country)" '{online:$online,ip:$ip,ssid:$ssid,country:$country}'
+    jq -cn --argjson online "${online}" --arg ip "${cur_ip}" --arg ssid "${cur_ssid}" --arg country "$(get_wifi_country)" '{online:$online,ip:$ip,ssid:$ssid,country:$country}'
     ;;
   *) echo "Uso: $0 {scan|connect <ssid> [pass]|ap-start|watchdog|country-get|country-set <CC>|diag|status}" >&2; exit 1 ;;
 esac
